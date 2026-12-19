@@ -156,3 +156,54 @@ La nota de GCC sobre `std::pair` en `main.cpp` ya existía y no es un error.
 
 Base: `b02fea21122e49fee3f5e2d50b1423c5031d5de9`  
 Final: `ebe8907ea74fc6d29674f4d1936dcf6d89b795c6`
+
+## 15. Diagnóstico de sesión e identidad del fork
+
+**Fecha:** 2026-12-19  
+**Rama:** `cursor/session-diagnostics-branding-c1a9`  
+**Base:** `c4656821fd590cc1e3aa53fc2a38733cf6470773`  
+**Commit de código:** `667b609464495357ebd2fd71e5804ae1630638eb`  
+**Build embebido:** `667b6094`  
+**NRO:** `/workspace/green-nx.nro`  
+**Tamaño:** 23 307 291 bytes  
+**SHA-256:** `860cafa0bd34d720286ac7585dced9bfae96f2b9fa8eed55c2301315e055be08`
+
+### Causa del bloqueo
+
+No identificada. En `ebe8907`, el texto `Requesting a session` se muestra justo antes de `POST /v5/sessions/cloud/play` (o `/home/play`). El código no demuestra un defecto determinista en ese punto: la petición puede fallar, agotar el tiempo de curl o devolver un cuerpo que el cliente no puede interpretar, y la pantalla anterior no distinguía esas causas. No se cambió el protocolo, los tiempos de espera ni el bypass de región.
+
+La siguiente ejecución en la consola debe dejar en `debug-report.txt` si la petición de sesión empezó, el código HTTP, los tiempos de curl cuando existan, el error saneado del servicio y el estado de polling.
+
+### Instrumentación
+
+- Informe único `sdmc:/switch/green-nx/debug-report.txt`, creado al arrancar, tope aproximado de 256 KiB. El lanzamiento anterior queda en `debug-report-prev.txt`.
+- Eventos de autenticación, preparación, creación de sesión, polling, ICE, DTLS/SCTP, canales, primer RTP, primer frame decodificado y primer frame presentado.
+- Muestras cada 5 segundos durante la negociación y el streaming.
+- La pantalla de conexión muestra etapa, intento o poll, y segundos transcurridos.
+- Un error de escritura del informe no detiene la aplicación.
+
+### Métricas disponibles
+
+Video: paquetes, frames, decodificados, presentados, bitrate de la ventana, drops, NACK, PLI, esperas de IDR, profundidad de cola, tiempo de decode, tiempo de present, errores de decode.  
+Audio: recibidos, perdidos, PLC, descartes, overflow del inbox, underruns, profundidad.  
+Red: pérdida RTCP ya calculada para el HUD, bitrate recibido, estado ICE. No hay RTT ni jitter inventados.  
+Sistema: memoria usada, total y pico del proceso; modo handheld/docked; batería al arrancar si `psm` responde. No hay uso de CPU/GPU ni temperatura.
+
+### Protección de datos
+
+El informe sanea tokens, cookies, códigos de dispositivo, `gsToken`, `a=ice-pwd`, direcciones IP y MAC. Los endpoints se registran sin query string y con el id de sesión sustituido. Los cuerpos HTTP se resumen con campos elegidos, no se vuelca el JSON completo.
+
+### Identidad
+
+El producto sigue llamándose green-nx. La versión base sigue siendo `v1.0.31pre2`. El build del fork es el SHA corto. La UI y el README dicen: Fork maintained by @Hacknel; Original project by @rmrf404. La licencia sigue siendo GPL-3.0. El autor del NACP es `rmrf404 / Hacknel`.
+
+### Tests
+
+| Prueba | Resultado |
+| --- | --- |
+| `make -f Makefile.pc test` | `host tests passed`, incluidos sanitización, tope del informe, rotación y fallo de escritura |
+| Tests previos de OAuth, streaming, Teredo y SDP | en verde |
+| `make -f Makefile.pc` | harness PC construido |
+| Build Switch en `devkitpro/devkita64` | `green-nx.nro` generado con build `667b6094` |
+
+No se ejecutó la aplicación en una Nintendo Switch física. El bloqueo de sesión no queda demostrado como resuelto.
