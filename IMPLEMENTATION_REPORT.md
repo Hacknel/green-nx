@@ -1,84 +1,80 @@
-# Informe de implementación — diagnóstico de rendimiento y lanzamiento
+# Informe de cambios — corrección dirigida
 
 **Fecha:** 2026-12-19  
-**Rama:** `cursor/perf-diagnostics-launch-918d`  
-**Base:** `28568863a3d1bb2a4e787a906b9101050bad469c`  
-**Commit de código:** `3598cd94d28f1747c3d5061609286bedc6b86276`  
-**Build embebido:** `3598cd94`  
+**Rama:** `cursor/targeted-perf-correction-918d`  
+**Versión del fork:** `v1.0.31pre3`  
+**Base upstream:** `v1.0.31pre2`  
+**Commit de código:** `475e2573bfba4689347e3e1024ee33cf14f11dce`  
+**Build embebido:** `475e2573`  
 **NRO:** `/workspace/green-nx.nro`  
-**Tamaño:** 23 315 483 bytes  
-**SHA-256:** `5c96ebcdb9baa2646f24b2203e242b4d760fb27d44ecf3404a026334a84a976a`
+**Tamaño:** 23 319 579 bytes  
+**SHA-256:** `6fc8e483744e277bd37333e147883ef4433d66644769ccaef4c872feaaadc43e`
 
-Los archivos `error-log.txt` y `stream-log.txt` de la ejecución en Switch no estaban en este entorno. Los números de abajo son los que vinieron en el pedido, no una relectura de esos archivos.
+No se afirma que el present haya llegado a 60 FPS estables. Este build no se volvió a ejecutar en la Switch.
 
-No se afirma que la irregularidad visual, los underruns ni los fallos de otros títulos estén resueltos.
+## Contadores
 
-## Lo que ya funcionó
+- `frames_rx`: access units que el jitter buffer entregó.
+- `decoded`: llamadas a decode que devolvieron un frame.
+- `presented`: presents cuyo `frame_seq` era distinto del anterior.
+- `repeated`: presents que volvieron a mostrar el mismo `frame_seq`.
+- `skipped`: saltos de `frame_seq` mayores que 1 entre dos presents nuevos.
 
-Control Ultimate Edition completó creación de sesión, provisioning, ICE, DTLS/SRTP, SCTP, handshake, deko3d, audio y video, a 1080p HQ, 60 FPS y 30 Mbps. Ese camino no se modificó.
+En Broken Age, al final del tramo registrado, `presented + repeated` es 5345 en unos 89 s, cerca de 60 presents por segundo. `decoded` es 5355 y `presented` 4921. `skipped` 423 y `repeated` 424 van casi a la par.
+
+En Control, `presented + repeated` también queda cerca de 60 por segundo. `decoded` sigue a `frames_rx`. La diferencia está entre el frame decodificado y el present nuevo.
 
 ## Pacing
 
-En los 46 intervalos reportados:
+NVDEC no es el cuello: decode medio 4–5 ms, máximo 7–8 ms, cola 0.
 
-- unos 45,5 frames nuevos presentados por segundo
-- unas 13,4 repeticiones por segundo
-- unos 11 frames omitidos por segundo
-- fuente marcada como 60 FPS
+El present Steady toma el frame compartido más reciente en un reloj de 59,94 Hz. Si dos frames se decodifican dentro del mismo intervalo, el present muestra el último y el anterior cuenta como skipped. Un present posterior sin frame nuevo cuenta como repeated. Eso explica que skipped y repeated avancen juntos mientras la recepción y el decode siguen cerca de 60 FPS.
 
-45,5 + 13,4 se acerca a la cadencia de presentación de ~60 Hz. Eso es compatible con un presentador que sigue refrescando, mientras una parte de los frames decodificados no llega a mostrarse como frame nuevo. El log anterior no separaba frames recibidos de frames decodificados, así que no demuestra si el salto ocurrió antes de NVDEC, en el decode o entre decode y present.
+No se cambió Steady, Smooth, `waitIdle`, prioridades ni la cadencia. El informe no demuestra un defecto distinto de ese muestreo del frame más reciente.
 
-El modo Steady no se cambió. Smooth no se activó por defecto. `waitIdle`, prioridades y cadencias quedan igual.
+## Intervalo de 382 ms
 
-El informe nuevo registra, cada 5 segundos:
+`decode_gap_max_ms` es el hueco máximo entre dos frames decodificados con éxito, no la duración de un decode.
 
-- frames recibidos, decodificados, presentados, repetidos y omitidos
-- intervalo máximo entre paquetes de video y jitter de llegada calculado
-- frames incompletos y pérdida RTCP ya usada por el HUD
-- latencia de decode media y máxima, e intervalo máximo entre frames decodificados
-- duración máxima del present
-
-`DkVideoRenderer::render()` termina en `waitIdle()`, así que la duración del present incluye esa espera. No hay un contador GPU aparte.
-
-## Socket UDP
-
-`main.cpp` pide `udp_rx_buf_size = 512 KiB` al iniciar sockets. libpeer pide después `SO_RCVBUF` de 4 MiB y, si falla, registra `SO_RCVBUF failed. ignore` y sigue. El aviso anterior no incluía errno ni el tamaño efectivo, así que ese texto no demuestra que el socket se haya quedado sin buffer.
-
-No se cambió ningún tamaño de buffer. El siguiente arranque registra si el init de 512 KiB entró o cayó al default, y libpeer registra tamaño pedido, errno y tamaño efectivo cuando `getsockopt` lo devuelve.
+En Control ese máximo pasó de 177 a 382 en la misma ventana de 5 s en la que `dropped` pasó a 1, los NACK subieron de 6 a 24, apareció un PLI y `idr_waits` pasó de 1 a 20. El decode máximo siguió en 7 ms. El hueco coincide con la espera de un IDR después de pérdida, no con NVDEC.
 
 ## Audio
 
-El reporte indica 4 paquetes perdidos, 5 underruns, 0 errores de decode, buffer entre 0 y 252 ms, y servo en el tope de -2000 ppm. Con esos datos no se puede separar pérdida, ráfaga de llegada y retraso del hilo de decode.
+El servo apunta a 100 ms y se limita a ±2000 ppm. En Control el buffer llegó a 234 ms y la media a 213–217 ms, por encima del objetivo, así que el ajuste bajó hasta el tope negativo para vaciar el ring. Después el buffer volvió a ~159 ms y el ajuste a -1434 ppm. No se cambió el prebuffer de 80 ms, el jitter de 8 paquetes, el PLC ni el servo.
 
-No se cambió el prebuffer de 80 ms ni el servo. El informe ahora añade profundidad del inbox, profundidad del ring en el último underrun, hueco máximo del hilo de decode y hueco máximo de llegada de audio. Esas lecturas son atómicas y no bloquean el hilo de salida.
+Los underruns de Control fueron 2. El hueco máximo del hilo de decode de audio fue 7 ms. Eso no justifica cambiar el buffer.
 
-## DNS y TLS
+## Memoria
 
-El pedido indica fallos DNS, timeout HTTPS y validación TLS hacia `login.microsoftonline.com`. La verificación TLS sigue activa. Cada fallo HTTP del informe incluye host, endpoint sin parámetros, código curl, etapa DNS/conexión/TLS/transferencia, errno y resultado de verificación cuando curl lo entrega. También se registra el año del reloj de la consola y si cae entre 2024 y 2035. No se registra la dirección IP del peer.
+`mem_used` y `mem_total` salían de `svcGetInfo` con `InfoType_UsedMemorySize` e `InfoType_TotalMemorySize`: memoria del proceso, no el heap. En title mode ese pool se reserva al arrancar, por eso 3 339 825 152 y 3 343 908 864 se mantuvieron fijos. La diferencia es de unos 4 MiB. Eso no demuestra agotamiento de RAM.
 
-Un fallo aislado de DNS o timeout queda distinguido de un `ssl_verify` distinto de cero. La causa de los errores de esa ejecución no se revalidó aquí.
+El informe ahora etiqueta esos valores como `proc_mem_*` y añade `heap_region` (`InfoType_HeapRegionSize`) y `heap_used`, `heap_free`, `heap_peak` desde `mallinfo()`.
 
-## Lanzamiento por título
+## UDP
 
-Control arrancó. Para otros títulos, cada intento registra nombre, title ID, tipo de oferta, región, calidad, derechos conocidos del catálogo, y el motor sigue registrando la petición, el HTTP, el error saneado, el parsing y el provisioning. No se volcó JSON completo. No se cambiaron las ofertas ni se añadió un bypass.
+libpeer pidió 4 MiB, `setsockopt` devolvió errno 105 (`ENOBUFS`) y `getsockopt` dejó el tamaño efectivo en 524288, igual al init global de 512 KiB. El fallback global quedó activo. No se aumentó el buffer. El informe de esta sesión no trae un contador de descartes UDP del socket; `dropped=0` en Broken Age y `dropped=1` en Control son frames incompletos del jitter de video, no una medida del socket.
 
-Sin el log del título que falló, no se puede decir si el origen fue derecho, disponibilidad, backend, catálogo o protocolo.
+## Sesión
 
-## Archivo único
+`WaitingForResources` con HTTP 200 es el estado de Xbox. El polling no se aceleró. La pantalla ahora dice que Xbox está asignando un servidor y que puede tardar varios minutos, con el poll y el tiempo transcurrido. B sigue cancelando.
 
-La aplicación escribe `sdmc:/switch/green-nx/debug-report.txt` desde el arranque, con tope aproximado de 256 KiB y rotación a `debug-report-prev.txt`. Redacta tokens, `accessKey`, `clientAppInstallId`, cookies, SDP/ICE, IP y MAC.
+Un 404 de `/cloud/active` se registra como ausencia de sesión activa.
 
-## Branding
+Un 403 `OfferingAccessDenied` de xgpuwebf2p se registra aparte cuando xgpuweb sigue listo.
 
-green-nx, Hacknel Fork, mantenido por @Hacknel, proyecto original de @rmrf404, versión upstream `v1.0.31pre2`, build `3598cd94`. GPL-3.0 se conserva.
+Los UUID de sesión en URLs de transporte se redactan.
 
 ## Tests
 
 | Prueba | Resultado |
 | --- | --- |
-| `make -f Makefile.pc test` | `host tests passed` |
+| `make -f Makefile.pc test` | `host tests passed`, incluida la redacción de UUID |
 | `make -f Makefile.pc` | harness PC construido |
-| Rebuild de libpeer con el parche de diagnóstico | `libpeer.a` instalado |
 | Build Switch | `green-nx.nro` generado |
 
-No hubo una nueva ejecución en Nintendo Switch.
+## Riesgos pendientes
+
+- El present Steady puede seguir mostrando menos frames nuevos que los decodificados cuando la entrega llega a ráfagas. No se midió de nuevo en hardware.
+- El hueco de 382 ms puede repetirse si se pierde un frame y hay que esperar un IDR.
+- `mallinfo` describe el heap de newlib, no toda la memoria del proceso.
+- No hay contador de descartes del socket UDP.
