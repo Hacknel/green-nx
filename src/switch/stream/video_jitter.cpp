@@ -276,7 +276,17 @@ void VideoJitterBuffer::receive(const uint8_t* rtp, size_t len, uint64_t now_ms,
     pk.payload.assign(payload, payload + payload_len);
     f->packets.push_back(std::move(pk));
 
-    // --- drain: emit complete frames in timestamp order; time out the rest ---
+    drain(now_ms, emit, want_keyframe);
+}
+
+void VideoJitterBuffer::expire(uint64_t now_ms, const Emit& emit,
+                               bool* want_keyframe) {
+    drain(now_ms, emit, want_keyframe);
+}
+
+void VideoJitterBuffer::drain(uint64_t now_ms, const Emit& emit,
+                              bool* want_keyframe) {
+    // Emit complete frames in timestamp order; time out the rest.
     std::vector<uint8_t> au;
     for (;;) {
         if (frames_.empty()) break;

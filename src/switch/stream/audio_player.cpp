@@ -125,6 +125,9 @@ void AudioPlayer::submit(uint16_t seq, const uint8_t* data, size_t size) {
 }
 
 void AudioPlayer::thread_main() {
+    // Decode sits just under the output thread: a late decode drains the ring
+    // even when audout itself is ready. 0x20 stays above the main thread.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x20);
     std::deque<InPacket> batch;
     while (!quit_.load()) {
         {
@@ -158,7 +161,25 @@ void AudioPlayer::thread_main() {
         batch.clear();
 
         std::vector<uint8_t> pkt;
-        while (reorder_.pop(pkt)) {
+        uint32_t skipped = 0;
+        while (reorder_.pop(pkt, &skipped)) {
+            // Conceal packets the reorder buffer gave up on. Opus PLC keeps
+            // the decoder state continuous, so the next real packet does not
+            // click, and playback does not wait out the old 640 ms gap.
+            if (skipped > 0) {
+                int conceal = opus_packet_get_nb_samples(
+                    pkt.data(), static_cast<opus_int32>(pkt.size()),
+                    kSampleRate);
+                if (conceal <= 0 || conceal > kMaxFrameSamples) conceal = 960;
+                uint32_t gaps = skipped > 8 ? 8 : skipped;
+                for (uint32_t i = 0; i < gaps; ++i) {
+                    int concealed =
+                        opus_decode(decoder_, nullptr, 0, pcm_.data(),
+                                    conceal, 0);
+                    if (concealed <= 0) break;
+                    push_pcm(pcm_.data(), concealed * kChannels);
+                }
+            }
             int samples =
                 opus_decode(decoder_, pkt.data(),
                             static_cast<opus_int32>(pkt.size()), pcm_.data(),

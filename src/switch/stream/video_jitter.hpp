@@ -35,6 +35,11 @@ public:
     void receive(const uint8_t* rtp, size_t len, uint64_t now_ms,
                  const Emit& emit, const NackFn& nack, bool* want_keyframe);
 
+    // Drop a frame whose retransmit never arrived, even when no newer packet
+    // has shown up to run receive(). The worker calls this while the socket
+    // is idle so a lost tail packet cannot sit past kHoldMs.
+    void expire(uint64_t now_ms, const Emit& emit, bool* want_keyframe);
+
     bool report_stats(uint8_t* fraction_lost, uint32_t* cumulative_lost,
                       uint32_t* highest_seq_ext);
 
@@ -58,6 +63,7 @@ private:
         std::vector<Packet> packets;
     };
 
+    void drain(uint64_t now_ms, const Emit& emit, bool* want_keyframe);
     Frame* find_or_create(uint32_t ts, uint64_t now_ms);
     bool try_assemble(Frame& f, std::vector<uint8_t>& au, uint16_t* marker_seq,
                       bool expired);

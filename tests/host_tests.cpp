@@ -10,6 +10,7 @@
 #include "../src/core/catalog.hpp"
 #include "../src/core/session.hpp"
 #include "../src/core/xcloud_protocol.hpp"
+#include "../src/switch/stream/audio_jitter.hpp"
 
 namespace {
 
@@ -132,6 +133,39 @@ void test_input() {
     EXPECT(packet_sequence(again) == 2);
 }
 
+void test_audio_jitter() {
+    gnx::stream::AudioJitterBuffer buffer;
+    const uint8_t packet[] = {1, 2, 3};
+    std::vector<uint8_t> out;
+    uint32_t skipped = 99;
+
+    buffer.push(10, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped));
+    EXPECT(skipped == 0);
+    EXPECT(out.size() == sizeof(packet));
+
+    // One missing packet stays held while only a few later packets arrive.
+    buffer.push(12, packet, sizeof(packet));
+    buffer.push(13, packet, sizeof(packet));
+    EXPECT(!buffer.pop(out, &skipped));
+
+    // The late packet still plays, in order, once it arrives.
+    buffer.push(11, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped));
+    EXPECT(skipped == 0);
+    EXPECT(buffer.pop(out, &skipped));
+    EXPECT(buffer.pop(out, &skipped));
+
+    // A gap that outlasts the reorder window is skipped and reported, so the
+    // decoder can conceal it instead of stalling.
+    buffer.push(20, packet, sizeof(packet));
+    for (uint16_t seq = 21; seq <= 28; ++seq)
+        buffer.push(seq, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped));
+    EXPECT(skipped == 6);  // 14..19 were never received
+    EXPECT(buffer.lost() >= 6);
+}
+
 void test_preferred_region() {
     gnx::EndpointCredentials credentials;
     credentials.host = "https://default.example";
@@ -179,6 +213,7 @@ int main() {
     test_merge_ads();
     test_sdp();
     test_input();
+    test_audio_jitter();
     test_preferred_region();
     test_teredo();
     if (g_fails) {
