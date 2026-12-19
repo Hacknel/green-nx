@@ -465,6 +465,11 @@ void test_debug_sanitize() {
     EXPECT(clean.find("aa:bb:cc:dd:ee:ff") == std::string::npos);
     EXPECT(clean.find("KEY123") == std::string::npos);
     EXPECT(clean.find("INSTALL99") == std::string::npos);
+    const std::string uuid = gnx::sanitize_diagnostic(
+        "DELETE https://mxc.example/v5/sessions/cloud/"
+        "92B2439D-EF2E-4287-A2C8-29CED26430F3");
+    EXPECT(uuid.find("92B2439D-EF2E-4287-A2C8-29CED26430F3") == std::string::npos);
+    EXPECT(uuid.find("{uuid}") != std::string::npos);
     gnx::HttpTiming timing;
     EXPECT(std::string(gnx::http_failure_stage(CURLE_COULDNT_RESOLVE_HOST,
                                                timing)) == "dns");

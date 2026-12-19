@@ -41,7 +41,7 @@
 #endif
 
 #ifndef GNX_VERSION
-#define GNX_VERSION "1.0.31pre2"
+#define GNX_VERSION "1.0.31pre3"
 #endif
 #ifndef GNX_BUILD
 #define GNX_BUILD "unknown"

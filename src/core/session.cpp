@@ -403,10 +403,14 @@ void GssvSession::cleanup_stale_sessions(
                       platform == "home" ? QualityTier::P720
                                          : QualityTier::P1080HQ);
     try {
-        json response = parse_or_throw(
+        HttpResponse active =
             http.get(credentials.host + "/v5/sessions/" + platform + "/active",
-                     probe.headers()),
-            "active sessions");
+                     probe.headers());
+        if (active.status == 404) {
+            debug_report_event("session", "no active session");
+            return;
+        }
+        json response = parse_or_throw(active, "active sessions");
         std::vector<std::string> paths;
         // Collect any "sessionPath"/"path" strings anywhere in the response.
         std::function<void(const json&)> walk = [&](const json& node) {
