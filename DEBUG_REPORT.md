@@ -20,4 +20,8 @@ Settings shows the same path. If the card cannot be written, the app keeps runni
 
 Connection stages, HTTP status, sanitized service errors, ICE candidate types, and stream counters. It does not store tokens, device codes, cookies, ICE passwords, full SDP, or IP addresses.
 
-The older `stream-log.txt` is still written during a stream. The debug report is the file to send for diagnosis.
+Video counters distinguish the whole session from the current jitter-buffer generation. `packets`, `frames_rx`, `dropped`, `nacks`, and `idr_waits` stay cumulative across a jitter reset. `packets_gen`, `frames_gen`, `dropped_gen`, `nacks_gen`, and `idr_waits_gen` restart with each generation. `interval_*` is the change since the previous sample. `requested_fps` is the FPS asked of Xbox. `decode_fps` and `present_fps` are measured from decoded frames and unique presented frames. `cadence_fps` is inferred from decode spacing and is not the requested FPS.
+
+`proc_pool_*` comes from `svcGetInfo` process memory (`InfoType_UsedMemorySize` / `InfoType_TotalMemorySize`). That pool is reserved at launch in title mode and is not the heap. `heap_used`, `heap_free`, and `heap_peak` come from newlib `mallinfo()`. `heap_region_bytes` is `InfoType_HeapRegionSize`.
+
+`stream-log.txt` is still written during a stream, and its lines now pass through the same sanitizer. The debug report is the file to send for diagnosis.

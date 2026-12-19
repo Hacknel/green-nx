@@ -69,40 +69,106 @@ bool parse_rtp(const uint8_t* rtp, size_t len, uint16_t* seq, uint32_t* ts,
 
 uint8_t nal_type(const uint8_t* p, size_t len) { return len ? (p[0] & 0x1f) : 0; }
 
+// Constrained Baseline (profile-level-id 42e01f) does not use data partitions.
+// Types 2, 3 and 4, type 0, and aggregation types are rejected here so a
+// reconstructed header of those values never reaches FFmpeg. The hardware log
+// showed "Invalid NAL unit 0" and "data partitioning" after loss; those
+// messages are what FFmpeg prints when it parses a damaged NAL header, not
+// evidence that the encoder selected partition mode.
+bool valid_vcl_or_parameter_nal(uint8_t header) {
+    if (header & 0x80) return false;  // forbidden_zero_bit
+    uint8_t t = header & 0x1f;
+    if (t == 0 || t == 2 || t == 3 || t == 4) return false;
+    return t >= 1 && t <= 23;
+}
+
 bool is_partition_head(const uint8_t* p, size_t len) {
     uint8_t t = nal_type(p, len);
-    if (t == 28) return len > 1 && (p[1] & 0x80) != 0;  // FU-A start
-    return t >= 1 && t <= 24;                            // single NALU or STAP-A
+    if (t == 28) {
+        if (len < 2 || (p[0] & 0x80)) return false;
+        const bool start = (p[1] & 0x80) != 0;
+        const bool end = (p[1] & 0x40) != 0;
+        if (!start || end) return false;  // RFC 6184: S and E are exclusive
+        return valid_vcl_or_parameter_nal(
+            static_cast<uint8_t>((p[0] & 0xe0) | (p[1] & 0x1f)));
+    }
+    if (t == 24) return len > 1 && (p[0] & 0x80) == 0;
+    return valid_vcl_or_parameter_nal(len ? p[0] : 0);
 }
 
 void append(std::vector<uint8_t>& au, const uint8_t* d, size_t n) {
     au.insert(au.end(), d, d + n);
 }
 
-void depacketize(const uint8_t* p, size_t len, std::vector<uint8_t>& au) {
-    if (!len) return;
-    uint8_t t = nal_type(p, len);
-    if (t >= 1 && t <= 23) {
-        append(au, kStartCode, 4);
-        append(au, p, len);
-    } else if (t == 24) {  // STAP-A
-        size_t i = 1;
-        while (i + 2 <= len) {
-            size_t n = (p[i] << 8) | p[i + 1];
-            i += 2;
-            if (!n || i + n > len) break;
+// Rebuild one Annex-B access unit. Returns false if the packet sequence is
+// structurally illegal: a truncated STAP-A, a FU-A without its start or end,
+// a continuation with no open fragment, or a NAL type this profile cannot use.
+bool depacketize_frame(const std::vector<const void*>& ordered_payloads,
+                       const std::vector<size_t>& ordered_lens,
+                       std::vector<uint8_t>& au) {
+    au.clear();
+    bool fu_open = false;
+    for (size_t n = 0; n < ordered_payloads.size(); ++n) {
+        const uint8_t* p = static_cast<const uint8_t*>(ordered_payloads[n]);
+        size_t len = ordered_lens[n];
+        if (!len) return false;
+        uint8_t t = nal_type(p, len);
+        if (t >= 1 && t <= 23) {
+            if (fu_open || !valid_vcl_or_parameter_nal(p[0])) return false;
             append(au, kStartCode, 4);
-            append(au, p + i, n);
-            i += n;
+            append(au, p, len);
+        } else if (t == 24) {  // STAP-A
+            if (fu_open || (p[0] & 0x80)) return false;
+            size_t i = 1;
+            bool any = false;
+            while (i < len) {
+                if (i + 2 > len) return false;
+                size_t nal_len = (static_cast<size_t>(p[i]) << 8) | p[i + 1];
+                i += 2;
+                if (!nal_len || i + nal_len > len) return false;
+                if (!valid_vcl_or_parameter_nal(p[i])) return false;
+                append(au, kStartCode, 4);
+                append(au, p + i, nal_len);
+                i += nal_len;
+                any = true;
+            }
+            if (!any) return false;
+        } else if (t == 28) {  // FU-A
+            if (len < 2 || (p[0] & 0x80) || (p[1] & 0x20)) return false;
+            const bool start = (p[1] & 0x80) != 0;
+            const bool end = (p[1] & 0x40) != 0;
+            if (start && end) return false;
+            if (start) {
+                if (fu_open) return false;
+                uint8_t header =
+                    static_cast<uint8_t>((p[0] & 0xe0) | (p[1] & 0x1f));
+                if (!valid_vcl_or_parameter_nal(header)) return false;
+                append(au, kStartCode, 4);
+                au.push_back(header);
+                fu_open = true;
+            } else if (!fu_open) {
+                return false;
+            }
+            append(au, p + 2, len - 2);
+            if (end) fu_open = false;
+        } else {
+            return false;
         }
-    } else if (t == 28) {  // FU-A
-        if (len < 2) return;
-        if (p[1] & 0x80) {  // start
-            append(au, kStartCode, 4);
-            au.push_back(static_cast<uint8_t>((p[0] & 0xe0) | (p[1] & 0x1f)));
-        }
-        append(au, p + 2, len - 2);
+        if (au.size() > kMaxAccessUnitBytes) return false;
     }
+    return !fu_open && !au.empty();
+}
+
+bool annexb_valid(const std::vector<uint8_t>& au) {
+    bool saw_nal = false;
+    for (size_t i = 0; i + 4 < au.size(); ++i) {
+        if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1) {
+            if (!valid_vcl_or_parameter_nal(au[i + 4])) return false;
+            saw_nal = true;
+            i += 3;
+        }
+    }
+    return saw_nal;
 }
 
 bool has_keyframe(const std::vector<uint8_t>& au) {
@@ -132,6 +198,11 @@ void VideoJitterBuffer::reset() {
     have_seq_ = false;
     max_seq_ = 0;
     cycles_ = base_seq_ = received_ = received_prior_ = expected_prior_ = 0;
+}
+
+void VideoJitterBuffer::require_keyframe(bool* want_keyframe) {
+    waiting_keyframe_ = true;
+    if (want_keyframe) *want_keyframe = true;
 }
 
 bool VideoJitterBuffer::report_stats(uint8_t* fraction_lost,
@@ -294,37 +365,40 @@ void VideoJitterBuffer::nack_known_gaps(uint64_t now_ms, const NackFn& nack,
 }
 
 // Assemble a complete access unit from a frame if all its packets are present.
-// Returns false if the frame is not yet internally complete/assemblable.
+// NotReady: still waiting for a packet or the marker.
+// Invalid: packets are contiguous through the marker, but the reconstructed
+// unit is not a legal H.264 access unit. The caller drops it and waits for IDR.
 // An expired hold never relaxes this: an incomplete AU is not returned.
-bool VideoJitterBuffer::try_assemble(Frame& f, std::vector<uint8_t>& au,
-                                     uint16_t* marker_seq) {
-    bool have_marker = false;
-    for (const auto& pk : f.packets)
-        if (pk.marker) { *marker_seq = pk.seq; have_marker = true; break; }
-    if (!have_marker) return false;
+VideoJitterBuffer::Assemble VideoJitterBuffer::try_assemble(
+    Frame& f, std::vector<uint8_t>& au, uint16_t* marker_seq) {
+    if (f.packets.empty()) return Assemble::NotReady;
 
     std::vector<const Packet*> ordered;
     ordered.reserve(f.packets.size());
     for (const auto& pk : f.packets) ordered.push_back(&pk);
-    uint16_t ms = *marker_seq;
     std::sort(ordered.begin(), ordered.end(),
-              [ms](const Packet* a, const Packet* b) {
-                  return static_cast<uint16_t>(ms - a->seq) >
-                         static_cast<uint16_t>(ms - b->seq);
+              [](const Packet* a, const Packet* b) {
+                  return seq_before(a->seq, b->seq);
               });
 
-    // Emit as soon as the frame is internally complete: its lowest-seq packet
-    // must be a NALU/partition head, and its packets must be seq-contiguous up
-    // to the marker. We deliberately do NOT require contiguity *across* frames
-    // (a strict next-seq check) -- RTP padding/probing packets sit between
-    // frames and consume sequence numbers, and treating those as loss was
-    // dropping every frame and freezing the stream.
+    // The marker belongs on the last packet of the access unit. A marker on an
+    // earlier packet used to emit that prefix immediately and then discard the
+    // rest of the same timestamp as stale.
+    bool have_marker = false;
+    for (const Packet* pk : ordered)
+        if (pk->marker) have_marker = true;
+    if (!have_marker) return Assemble::NotReady;
+    if (!ordered.back()->marker) return Assemble::Invalid;
+    for (size_t i = 0; i + 1 < ordered.size(); ++i)
+        if (ordered[i]->marker) return Assemble::Invalid;
+    *marker_seq = ordered.back()->seq;
+
     const Packet* first = ordered.front();
     if (!is_partition_head(first->payload.data(), first->payload.size()))
-        return false;
+        return Assemble::NotReady;
     for (size_t i = 1; i < ordered.size(); ++i)
         if (ordered[i]->seq != static_cast<uint16_t>(ordered[i - 1]->seq + 1))
-            return false;  // gap inside the frame -> wait for retransmit
+            return Assemble::NotReady;  // gap inside the frame -> wait
 
     // The gap in front of the frame: a packet lost right before its first
     // fragment would otherwise be emitted as a frame missing its first NAL
@@ -332,14 +406,29 @@ bool VideoJitterBuffer::try_assemble(Frame& f, std::vector<uint8_t>& au,
     // frame instead of feeding a possibly incomplete access unit.
     if (have_next_ && first->seq != next_seq_ &&
         !only_padding_between(next_seq_, first->seq))
-        return false;
+        return Assemble::NotReady;
 
-    au.clear();
+    std::vector<const void*> payloads;
+    std::vector<size_t> lens;
+    payloads.reserve(ordered.size());
+    lens.reserve(ordered.size());
     for (const Packet* pk : ordered) {
-        depacketize(pk->payload.data(), pk->payload.size(), au);
-        if (au.size() > kMaxAccessUnitBytes) return false;
+        payloads.push_back(pk->payload.data());
+        lens.push_back(pk->payload.size());
     }
-    return !au.empty();
+    if (!depacketize_frame(payloads, lens, au) || !annexb_valid(au))
+        return Assemble::Invalid;
+    return Assemble::Ready;
+}
+
+void VideoJitterBuffer::drop_front(bool* want_keyframe) {
+    if (frames_.empty()) return;
+    last_ts_ = frames_.front().timestamp;
+    frames_.pop_front();
+    have_next_ = false;  // the lost frame's end is unknown
+    waiting_keyframe_ = true;
+    if (want_keyframe) *want_keyframe = true;
+    stats_.dropped++;
 }
 
 void VideoJitterBuffer::receive(const uint8_t* rtp, size_t len, uint64_t now_ms,
@@ -423,7 +512,8 @@ void VideoJitterBuffer::drain(uint64_t now_ms, const Emit& emit,
         Frame& front = frames_.front();
         uint16_t marker_seq = 0;
         const bool expired = now_ms - front.first_seen_ms > kHoldMs;
-        if (try_assemble(front, au, &marker_seq)) {
+        const Assemble assembled = try_assemble(front, au, &marker_seq);
+        if (assembled == Assemble::Ready) {
             last_ts_ = front.timestamp;
             next_seq_ = static_cast<uint16_t>(marker_seq + 1);
             have_next_ = true;
@@ -441,16 +531,16 @@ void VideoJitterBuffer::drain(uint64_t now_ms, const Emit& emit,
             emit(au.data(), au.size());
             continue;
         }
+        if (assembled == Assemble::Invalid) {
+            stats_.invalid++;
+            drop_front(want_keyframe);
+            continue;
+        }
         // Not assemblable yet. If it has waited long enough, give up on it (a
         // packet was lost and no retransmit came) and resync from the next
         // clean keyframe -- never feed the decoder a broken reference frame.
         if (expired) {
-            last_ts_ = front.timestamp;
-            frames_.pop_front();
-            have_next_ = false;  // the lost frame's end is unknown
-            waiting_keyframe_ = true;
-            *want_keyframe = true;
-            stats_.dropped++;
+            drop_front(want_keyframe);
             continue;
         }
         break;  // wait for more packets / retransmit

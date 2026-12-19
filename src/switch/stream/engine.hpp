@@ -225,6 +225,18 @@ private:
     std::atomic<uint32_t> decoded_frames_{0};
     std::atomic<uint32_t> presented_frames_{0};
     std::atomic<uint32_t> decode_errors_{0};
+    std::atomic<bool> decoder_flush_{false};
+    std::atomic<bool> video_resync_{false};
+    VideoJitterBuffer::Stats session_video_{};
+    uint32_t jitter_generation_ = 0;
+    int requested_fps_ = 60;
+    Uint64 wait_resources_started_ = 0;
+    Uint64 metrics_sample_ticks_ = 0;
+    uint32_t metrics_decoded_ = 0;
+    uint32_t metrics_presented_ = 0;
+    uint32_t metrics_repeated_ = 0;
+    uint32_t metrics_packets_ = 0;
+    uint32_t metrics_frames_ = 0;
     std::atomic<uint32_t> last_decode_ms_{0};
     std::atomic<uint32_t> last_present_ms_{0};
     std::atomic<bool> first_video_rtp_{false};
@@ -256,6 +268,9 @@ public:
     void log(const std::string& line);  // also used by the libpeer log sink
     void note_present(uint32_t present_ms);
     void sample_metrics(float mbps, float loss_pct);
+    // Adds the current jitter generation into the session totals, clears the
+    // decode queue, and starts a new generation that waits for a clean IDR.
+    void reset_video_pipeline(const char* reason);
 
 private:
     FILE* log_file_ = nullptr;

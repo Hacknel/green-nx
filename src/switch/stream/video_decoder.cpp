@@ -82,6 +82,13 @@ bool VideoDecoder::ensure_texture(SDL_Renderer* renderer, int width,
     return texture_ != nullptr;
 }
 
+void VideoDecoder::flush() {
+    if (context_) avcodec_flush_buffers(context_);
+    if (frame_) av_frame_unref(frame_);
+    if (packet_) av_packet_unref(packet_);
+    error_ = false;
+}
+
 bool VideoDecoder::decode(const uint8_t* data, size_t size) {
     av_packet_unref(packet_);
     if (av_new_packet(packet_, static_cast<int>(size)) != 0) return false;
@@ -93,10 +100,14 @@ bool VideoDecoder::decode(const uint8_t* data, size_t size) {
     }
 
     bool rendered = false;
+    bool corrupt = false;
     while (avcodec_receive_frame(context_, frame_) == 0) {
         if (frame_->decode_error_flags != 0 ||
-            (frame_->flags & AV_FRAME_FLAG_CORRUPT))
+            (frame_->flags & AV_FRAME_FLAG_CORRUPT)) {
             error_ = true;
+            corrupt = true;
+            continue;
+        }
 #ifdef __SWITCH__
         // Zero-copy: keep the raw NVTEGRA surface for the deko3d renderer -- no
         // GPU->CPU transfer, no software colour conversion (both of which
@@ -114,7 +125,7 @@ bool VideoDecoder::decode(const uint8_t* data, size_t size) {
         if (upload(frame_)) rendered = true;
 #endif
     }
-    return rendered;
+    return rendered && !corrupt;
 }
 
 bool VideoDecoder::upload(AVFrame* frame) {

@@ -22,9 +22,14 @@ public:
     bool init(SDL_Renderer* renderer);
     void shutdown();
 
-    // Feed one access unit; returns true if a new frame was rendered into
-    // the texture.
+    // Feed one access unit; returns true if a new clean frame was rendered.
+    // Corrupt frames are not published.
     bool decode(const uint8_t* data, size_t size);
+
+    // Drop decoder reference state after loss or a corrupt unit. The last
+    // published frame is kept so the display does not go empty while the
+    // next IDR is in flight.
+    void flush();
 
     // True (and reset) if a decode error/corrupt frame was seen since the last
     // call -- the caller should ask the server for a fresh keyframe.

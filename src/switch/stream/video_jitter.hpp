@@ -19,9 +19,9 @@ namespace gnx::stream {
 // (green/pink) or stalls. This buffer instead:
 //   * holds frames a short time (kHoldMs) so retransmits/reordering complete them,
 //   * emits complete frames strictly in timestamp (decode) order,
-//   * on unrecoverable loss (a frame times out, or a whole frame is missing),
-//     drops and refuses to emit anything until a fresh IDR -- no broken P-frames
-//     ever reach the decoder.
+//   * validates every reconstructed access unit before it reaches the decoder,
+//   * on unrecoverable loss or a corrupt unit, drops and refuses to emit
+//     anything until a fresh IDR -- no broken P-frames ever reach the decoder.
 class VideoJitterBuffer {
 public:
     using Emit = std::function<void(const uint8_t* data, size_t size)>;
@@ -40,12 +40,16 @@ public:
     void expire(uint64_t now_ms, const Emit& emit, const NackFn& nack,
                 bool* want_keyframe);
 
+    // Decoder reported a corrupt frame. Stop emitting until a fresh IDR and
+    // ask the caller to request a keyframe. Safe to call from the worker.
+    void require_keyframe(bool* want_keyframe);
+
     bool report_stats(uint8_t* fraction_lost, uint32_t* cumulative_lost,
                       uint32_t* highest_seq_ext);
 
     struct Stats {
         uint32_t packets = 0, frames = 0, dropped = 0, nacks = 0, resyncs = 0;
-        uint32_t nack_retries = 0, overflow = 0;
+        uint32_t nack_retries = 0, overflow = 0, invalid = 0;
         uint32_t last_frame_bytes = 0;
     };
     Stats stats() const { return stats_; }
@@ -68,10 +72,13 @@ private:
         uint64_t last_nack_ms = 0;
         uint8_t nacks = 0;
     };
+    enum class Assemble { NotReady, Ready, Invalid };
 
     void drain(uint64_t now_ms, const Emit& emit, bool* want_keyframe);
     Frame* find_or_create(uint32_t ts, uint64_t now_ms);
-    bool try_assemble(Frame& f, std::vector<uint8_t>& au, uint16_t* marker_seq);
+    Assemble try_assemble(Frame& f, std::vector<uint8_t>& au,
+                          uint16_t* marker_seq);
+    void drop_front(bool* want_keyframe);
     bool only_padding_between(uint16_t from, uint16_t to) const;
     void remember_padding(uint16_t seq);
     bool seq_received(uint16_t seq) const;
