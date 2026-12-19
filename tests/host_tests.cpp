@@ -358,7 +358,171 @@ void test_video_seq_wrap() {
     feed(jitter, sink, rtp_packet(65535, 2, false, kP), 20);
     // Frame at ts 2 started at 65535 after wrap; seq 0 is the marker. After
     // the missing 65535 arrives the frame can complete if it is contiguous.
-    EXPECT(sink.frames.size() >= 1);
+    EXPECT(sink.frames.size() == 2);
+}
+
+std::vector<uint8_t> fua(uint8_t nal, bool start, bool end,
+                         const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> payload;
+    payload.push_back(static_cast<uint8_t>(0x60 | 28));
+    payload.push_back(static_cast<uint8_t>((start ? 0x80 : 0) | (end ? 0x40 : 0) |
+                                           (nal & 0x1f)));
+    payload.insert(payload.end(), body.begin(), body.end());
+    return payload;
+}
+
+void test_fua_complete() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, false, fua(5, true, false, {0x11, 0x22})),
+         0);
+    feed(jitter, sink, rtp_packet(2, 1, true, fua(5, false, true, {0x33})), 1);
+    EXPECT(sink.frames.size() == 1);
+    if (sink.frames.size() == 1) {
+        const auto& au = sink.frames[0];
+        EXPECT(au.size() == 8);
+        EXPECT(au[4] == 0x65 && au[5] == 0x11 && au[6] == 0x22 && au[7] == 0x33);
+    }
+}
+
+void test_fua_missing_start() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, fua(1, false, false, {0xaa})), 10);
+    feed(jitter, sink, rtp_packet(3, 2, true, fua(1, false, true, {0xbb})), 11);
+    jitter.expire(300, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(jitter.waiting_keyframe());
+}
+
+void test_fua_missing_end() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, false, fua(5, true, false, {0x11})), 0);
+    feed(jitter, sink, rtp_packet(2, 1, true, fua(5, false, false, {0x22})), 1);
+    EXPECT(sink.frames.empty());
+    EXPECT(jitter.stats().invalid >= 1);
+    EXPECT(jitter.waiting_keyframe());
+}
+
+void test_stap_a() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    // STAP-A: SPS, PPS, IDR.
+    const std::vector<uint8_t> stap = {0x78, 0x00, 0x02, 0x67, 0x42,
+                                       0x00, 0x02, 0x68, 0xce, 0x00, 0x02,
+                                       0x65, 0x01};
+    feed(jitter, sink, rtp_packet(1, 1, true, stap), 0);
+    EXPECT(sink.frames.size() == 1);
+    if (sink.frames.size() == 1) EXPECT(sink.frames[0].size() == 18);
+
+    gnx::stream::VideoJitterBuffer bad;
+    JitterSink bad_sink;
+    // Second NAL length runs past the packet.
+    const std::vector<uint8_t> truncated = {0x78, 0x00, 0x02, 0x65, 0x01,
+                                            0x00, 0x08, 0x41};
+    feed(bad, bad_sink, rtp_packet(1, 1, true, truncated), 0);
+    EXPECT(bad_sink.frames.empty());
+    EXPECT(bad.stats().invalid >= 1);
+}
+
+void test_rtp_reorder() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(2, 1, true, fua(5, false, true, {0x33})), 0);
+    EXPECT(sink.frames.empty());
+    feed(jitter, sink, rtp_packet(1, 1, false, fua(5, true, false, {0x11})), 1);
+    EXPECT(sink.frames.size() == 1);
+}
+
+void test_missing_middle_packet() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, fua(1, true, false, {0x01})), 10);
+    feed(jitter, sink, rtp_packet(4, 2, true, fua(1, false, true, {0x03})), 11);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(!sink.nacks.empty());
+    feed(jitter, sink, rtp_packet(3, 2, false, fua(1, false, false, {0x02})), 20);
+    EXPECT(sink.frames.size() == 2);
+}
+
+void test_missing_last_fragment() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, fua(1, true, false, {0x01})), 10);
+    feed(jitter, sink, rtp_packet(3, 2, false, fua(1, false, false, {0x02})), 11);
+    jitter.expire(300, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(jitter.waiting_keyframe());
+    EXPECT(jitter.stats().dropped >= 1);
+}
+
+void test_consecutive_frame_loss() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, kP), 10);
+    feed(jitter, sink, rtp_packet(4, 3, false, kP), 11);
+    jitter.expire(400, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(jitter.waiting_keyframe());
+    feed(jitter, sink, rtp_packet(6, 4, true, kP), 410);
+    EXPECT(sink.frames.size() == 1);  // later P frames stay blocked
+}
+
+void test_pli_idr_recovery() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    jitter.require_keyframe(&sink.keyframe);
+    EXPECT(sink.keyframe);
+    EXPECT(jitter.waiting_keyframe());
+    feed(jitter, sink, rtp_packet(2, 2, true, kP), 10);
+    EXPECT(sink.frames.size() == 1);
+    feed(jitter, sink, rtp_packet(3, 3, true, kIdr), 20);
+    EXPECT(sink.frames.size() == 2);
+    EXPECT(!jitter.waiting_keyframe());
+}
+
+void test_decoder_reinit_gate() {
+    // A decoder flush is modeled here as a fresh keyframe gate: after reset,
+    // P frames from the previous generation must not be emitted, and the next
+    // IDR starts a new generation.
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, true, kP), 10);
+    EXPECT(sink.frames.size() == 2);
+    jitter.reset();
+    EXPECT(jitter.waiting_keyframe());
+    EXPECT(jitter.stats().packets == 0);
+    feed(jitter, sink, rtp_packet(3, 3, true, kP), 20);
+    EXPECT(sink.frames.size() == 2);
+    feed(jitter, sink, rtp_packet(4, 4, true, kIdr), 30);
+    EXPECT(sink.frames.size() == 3);
+}
+
+void test_marker_not_last() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    // Hold the marker packet until the later packet of the same timestamp is
+    // present, so assembly sees a marker that is not on the last sequence.
+    feed(jitter, sink, rtp_packet(2, 1, false, kP), 0);
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 1);
+    EXPECT(sink.frames.empty());
+    EXPECT(jitter.stats().invalid >= 1);
+}
+
+void test_stream_log_redaction() {
+    const std::string line = gnx::sanitize_diagnostic(
+        "send [control sid=0] {\"accessKey\":\"4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E\","
+        "\"message\":\"authorizationRequest\"} "
+        "clientAppInstallId=c97d7ee0-73b2-4239-bf1d-9d805a338429");
+    EXPECT(line.find("4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E") == std::string::npos);
+    EXPECT(line.find("c97d7ee0-73b2-4239-bf1d-9d805a338429") == std::string::npos);
 }
 
 void test_audio_reorder_and_gaps() {
@@ -606,6 +770,18 @@ int main() {
     test_video_idr_recovery();
     test_video_overflow();
     test_video_seq_wrap();
+    test_fua_complete();
+    test_fua_missing_start();
+    test_fua_missing_end();
+    test_stap_a();
+    test_rtp_reorder();
+    test_missing_middle_packet();
+    test_missing_last_fragment();
+    test_consecutive_frame_loss();
+    test_pli_idr_recovery();
+    test_decoder_reinit_gate();
+    test_marker_not_last();
+    test_stream_log_redaction();
     test_audio_reorder_and_gaps();
     test_audio_gap_over_eight();
     test_audio_plc();

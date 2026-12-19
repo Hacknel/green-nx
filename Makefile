@@ -12,7 +12,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 APP_TITLE   := green-nx
 APP_AUTHOR  := rmrf404 / Hacknel
-APP_VERSION := 1.0.31pre3
+APP_VERSION := 1.0.31pre4
 APP_ICON    := icon.jpg
 GNX_BUILD   ?= $(shell git -c safe.directory=$(CURDIR) rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
 

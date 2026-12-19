@@ -16,8 +16,14 @@ $(OUT)/host-tests: tests/host_tests.cpp $(CORE) src/core/*.hpp vendor/json.hpp s
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) tests/host_tests.cpp $(CORE) src/switch/stream/audio_jitter.cpp src/switch/stream/video_jitter.cpp -lcurl -lopus -o $@
 
-test: $(OUT)/host-tests
+$(OUT)/decoder-reinit: tests/decoder_reinit_test.cpp src/switch/stream/video_decoder.cpp src/switch/stream/video_decoder.hpp
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) tests/decoder_reinit_test.cpp src/switch/stream/video_decoder.cpp \
+		$(shell pkg-config --cflags --libs sdl2 libavcodec libavutil) -o $@
+
+test: $(OUT)/host-tests $(OUT)/decoder-reinit
 	$(OUT)/host-tests
+	$(OUT)/decoder-reinit
 
 clean:
 	rm -rf build/pc

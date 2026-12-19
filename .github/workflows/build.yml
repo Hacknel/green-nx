@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install libcurl and Opus
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libopus-dev
+      - name: Install libcurl, Opus, FFmpeg, and SDL
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libopus-dev libavcodec-dev libavutil-dev libsdl2-dev pkg-config
 
       - name: Build the PC harness
         run: make -f Makefile.pc CXX=g++

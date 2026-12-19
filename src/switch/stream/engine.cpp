@@ -122,11 +122,34 @@ void Engine::global_shutdown() {
 Engine::~Engine() { stop(); }
 
 void Engine::log(const std::string& line) {
+    const std::string safe = sanitize_diagnostic(line);
     std::lock_guard<std::mutex> lock(log_mutex_);
     if (!log_file_) return;
     std::fprintf(log_file_, "[%8llu] %s\n",
                  static_cast<unsigned long long>(SDL_GetTicks64()),
-                 line.c_str());
+                 safe.c_str());
+}
+
+void Engine::reset_video_pipeline(const char* reason) {
+    const auto gen = jitter_.stats();
+    session_video_.packets += gen.packets;
+    session_video_.frames += gen.frames;
+    session_video_.dropped += gen.dropped;
+    session_video_.nacks += gen.nacks;
+    session_video_.resyncs += gen.resyncs;
+    session_video_.nack_retries += gen.nack_retries;
+    session_video_.overflow += gen.overflow;
+    session_video_.invalid += gen.invalid;
+    {
+        std::lock_guard<std::mutex> lock(video_mutex_);
+        video_queue_.clear();
+        stream_gen_.fetch_add(1, std::memory_order_relaxed);
+    }
+    jitter_.reset();
+    jitter_generation_++;
+    decoder_flush_.store(true, std::memory_order_relaxed);
+    video_resync_.store(false, std::memory_order_relaxed);
+    if (reason) log(reason);
 }
 
 void Engine::note_present(uint32_t present_ms) {
@@ -148,14 +171,57 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
         std::lock_guard<std::mutex> lock(video_mutex_);
         queue = video_queue_.size();
     }
+    const uint32_t packets_session = session_video_.packets + video.packets;
+    const uint32_t frames_session = session_video_.frames + video.frames;
+    const uint32_t dropped_session = session_video_.dropped + video.dropped;
+    const uint32_t nacks_session = session_video_.nacks + video.nacks;
+    const uint32_t idr_session = session_video_.resyncs + video.resyncs;
+    const uint32_t invalid_session = session_video_.invalid + video.invalid;
+    const uint32_t decoded = decoded_frames_.load();
+    const uint32_t presented = presented_frames_.load();
+    const uint32_t repeated = pace_repeat_total_.load();
+    const Uint64 now_ticks = SDL_GetTicks64();
+    uint32_t decode_fps = 0, present_fps = 0;
+    uint32_t interval_packets = packets_session - metrics_packets_;
+    uint32_t interval_frames = frames_session - metrics_frames_;
+    uint32_t interval_decoded = decoded - metrics_decoded_;
+    uint32_t interval_presented = presented - metrics_presented_;
+    uint32_t interval_repeated = repeated - metrics_repeated_;
+    if (metrics_sample_ticks_ && now_ticks > metrics_sample_ticks_) {
+        const uint32_t dt = static_cast<uint32_t>(now_ticks - metrics_sample_ticks_);
+        decode_fps = interval_decoded * 1000u / dt;
+        present_fps = interval_presented * 1000u / dt;
+    }
+    metrics_sample_ticks_ = now_ticks;
+    metrics_decoded_ = decoded;
+    metrics_presented_ = presented;
+    metrics_repeated_ = repeated;
+    metrics_packets_ = packets_session;
+    metrics_frames_ = frames_session;
     std::string line =
-        "video packets=" + std::to_string(video.packets) +
-        " frames_rx=" + std::to_string(video.frames) +
-        " decoded=" + std::to_string(decoded_frames_.load()) +
-        " presented=" + std::to_string(presented_frames_.load()) +
-        " repeated=" + std::to_string(pace_repeat_total_.load()) +
+        "video packets=" + std::to_string(packets_session) +
+        " packets_gen=" + std::to_string(video.packets) +
+        " frames_rx=" + std::to_string(frames_session) +
+        " frames_gen=" + std::to_string(video.frames) +
+        " jitter_gen=" + std::to_string(jitter_generation_) +
+        " decoded=" + std::to_string(decoded) +
+        " presented=" + std::to_string(presented) +
+        " unique_presented=" + std::to_string(presented) +
+        " repeated=" + std::to_string(repeated) +
         " skipped=" + std::to_string(pace_skip_total_.load()) +
-        " dropped=" + std::to_string(video.dropped) +
+        " dropped=" + std::to_string(dropped_session) +
+        " dropped_gen=" + std::to_string(video.dropped) +
+        " invalid_au=" + std::to_string(invalid_session) +
+        " interval_packets=" + std::to_string(interval_packets) +
+        " interval_frames=" + std::to_string(interval_frames) +
+        " interval_decoded=" + std::to_string(interval_decoded) +
+        " interval_presented=" + std::to_string(interval_presented) +
+        " interval_repeated=" + std::to_string(interval_repeated) +
+        " requested_fps=" + std::to_string(requested_fps_) +
+        " decode_fps=" + std::to_string(decode_fps) +
+        " present_fps=" + std::to_string(present_fps) +
+        " cadence_fps=" +
+        std::to_string(source_refresh_period_.load() == 2 ? 30 : 60) +
         " arrival_max_ms=" + std::to_string(video_arrival_max_ms_.load()) +
         " jitter_ms=" + std::to_string(video_jitter_ms_.load()) +
         " decode_avg_ms=" +
@@ -165,9 +231,11 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
         " decode_max_ms=" + std::to_string(decode_ms_max_.load()) +
         " decode_gap_max_ms=" + std::to_string(decode_gap_max_ms_.load()) +
         " present_max_ms=" + std::to_string(present_ms_max_.load()) +
-        " nacks=" + std::to_string(video.nacks) +
+        " nacks=" + std::to_string(nacks_session) +
+        " nacks_gen=" + std::to_string(video.nacks) +
         " pli=" + std::to_string(pli_sent_.load()) +
-        " idr_waits=" + std::to_string(video.resyncs) +
+        " idr_waits=" + std::to_string(idr_session) +
+        " idr_waits_gen=" + std::to_string(video.resyncs) +
         " queue=" + std::to_string(queue) +
         " decode_ms=" + std::to_string(last_decode_ms_.load()) +
         " present_ms=" + std::to_string(last_present_ms_.load()) +
@@ -195,16 +263,16 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
     if (R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize,
                                CUR_PROCESS_HANDLE, 0))) {
         if (used > peak_used_memory_) peak_used_memory_ = used;
-        line += " proc_mem_used=" + std::to_string(used);
+        line += " proc_pool_used=" + std::to_string(used);
     }
     if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize,
                                CUR_PROCESS_HANDLE, 0)))
-        line += " proc_mem_total=" + std::to_string(total);
+        line += " proc_pool_total=" + std::to_string(total);
     if (peak_used_memory_)
-        line += " proc_mem_peak=" + std::to_string(peak_used_memory_);
+        line += " proc_pool_peak=" + std::to_string(peak_used_memory_);
     if (R_SUCCEEDED(svcGetInfo(&heap_region, InfoType_HeapRegionSize,
                                CUR_PROCESS_HANDLE, 0)))
-        line += " heap_region=" + std::to_string(heap_region);
+        line += " heap_region_bytes=" + std::to_string(heap_region);
     struct mallinfo heap = mallinfo();
     if (static_cast<u64>(heap.uordblks) > heap_peak_)
         heap_peak_ = static_cast<u64>(heap.uordblks);
@@ -299,6 +367,15 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
     have_video_rtp_ts_ = false;
     video_jitter_q4_ = 0;
     StreamProfile asked = stream_profile(tier, stream_budget_);
+    requested_fps_ = asked.fps;
+    session_video_ = {};
+    jitter_generation_ = 0;
+    metrics_sample_ticks_ = 0;
+    metrics_decoded_ = metrics_presented_ = metrics_repeated_ = 0;
+    metrics_packets_ = metrics_frames_ = 0;
+    decoder_flush_ = false;
+    video_resync_ = false;
+    wait_resources_started_ = 0;
     debug_report_event(
         "session",
         std::string("stream preparation start title=") + title_id +
@@ -549,13 +626,9 @@ void Engine::on_video(uint8_t* data, size_t size, void* user) {
         // Drop the broken tail and wait for a clean IDR instead of feeding
         // P-frames the decoder can only conceal.
         self->video_overflow_ = false;
-        {
-            std::lock_guard<std::mutex> lock(self->video_mutex_);
-            self->video_queue_.clear();
-        }
-        self->jitter_.reset();
+        self->reset_video_pipeline(
+            "video queue overflow: waiting for a clean IDR");
         want_keyframe = true;
-        self->log("video queue overflow: waiting for a clean IDR");
     }
     if (want_keyframe) self->request_keyframe_locked();
 }
@@ -1005,10 +1078,16 @@ void Engine::worker() {
                         session_state_name(state) + " (poll " +
                         std::to_string(poll) + ")");
                 }
-                if (state == SessionState::WaitingForResources)
+                if (state == SessionState::WaitingForResources) {
+                    if (!wait_resources_started_)
+                        wait_resources_started_ = SDL_GetTicks64();
+                    const unsigned waited_s = static_cast<unsigned>(
+                        (SDL_GetTicks64() - wait_resources_started_) / 1000);
                     set_status("Xbox is allocating a cloud server. This may "
-                               "take several minutes. · poll " +
+                               "take several minutes. · " +
+                               std::to_string(waited_s) + "s · poll " +
                                std::to_string(poll + 1));
+                }
                 else
                     set_status(std::string("Waiting for a server · ") +
                                session_state_name(state) + " · poll " +
@@ -1228,7 +1307,20 @@ void Engine::rearm_for_resume() {
     got_frame_ = false;
     last_media_ticks_ = 0;
     last_decode_ticks_ = 0;
+    {
+        const auto gen = jitter_.stats();
+        session_video_.packets += gen.packets;
+        session_video_.frames += gen.frames;
+        session_video_.dropped += gen.dropped;
+        session_video_.nacks += gen.nacks;
+        session_video_.resyncs += gen.resyncs;
+        session_video_.nack_retries += gen.nack_retries;
+        session_video_.overflow += gen.overflow;
+        session_video_.invalid += gen.invalid;
+    }
     jitter_.reset();
+    jitter_generation_++;
+    decoder_flush_.store(true, std::memory_order_relaxed);
     {
         // Drop the dead session's undecoded tail, and tell the decode thread
         // that any AU it already popped belongs to the dead stream (see
@@ -1720,11 +1812,11 @@ bool Engine::run_peer(GssvSession& session) {
                     decode_stall_resynced = true;
                     {
                         std::lock_guard<std::timed_mutex> lock(peer_mutex_);
-                        jitter_.reset();
+                        reset_video_pipeline(
+                            "video decode stalled 5s: jitter reset, waiting "
+                            "for a clean IDR");
                         request_keyframe_locked();
                     }
-                    log("video decode stalled 5s: jitter reset, waiting for "
-                        "a clean IDR");
                 } else if (now - last_decode <= 5000) {
                     decode_stall_resynced = false;
                 }
@@ -1803,8 +1895,9 @@ bool Engine::run_peer(GssvSession& session) {
                 hud.target_fps = asked.fps;
                 hud.target_kbps = asked.bitrate_kbps;
                 hud.budget = stream_budget_;
-                hud.frames_dropped = video_stats.dropped;
-                hud.nacks = video_stats.nacks;
+                hud.frames_dropped =
+                    session_video_.dropped + video_stats.dropped;
+                hud.nacks = session_video_.nacks + video_stats.nacks;
                 hud.pli = pli_sent_.load(std::memory_order_relaxed);
                 std::snprintf(hud.region, sizeof(hud.region), "%s",
                               preferred_region_.empty()
@@ -1876,8 +1969,10 @@ bool Engine::run_peer(GssvSession& session) {
                     std::to_string(pace_hold3_.exchange(0)) + "/" +
                     std::to_string(pace_hold4p_.exchange(0)) +
                     " skip=" + std::to_string(pace_skip_.exchange(0)) +
-                    " src=" + (source_refresh_period_.load() == 2 ? "30" : "60") +
-                    "fps q=" + std::to_string(smooth_q));
+                    " cadence=" +
+                    (source_refresh_period_.load() == 2 ? "30" : "60") +
+                    " requested=" + std::to_string(requested_fps_) +
+                    " q=" + std::to_string(smooth_q));
 #endif
                 // Input-channel health (#45): frames sent vs dropped waiting
                 // for peer_mutex_ vs rejected by SCTP, plus the sequence the
@@ -2016,13 +2111,18 @@ bool Engine::run_peer(GssvSession& session) {
                 &want_keyframe);
             if (video_overflow_) {
                 video_overflow_ = false;
+                reset_video_pipeline(
+                    "video queue overflow: waiting for a clean IDR");
+                want_keyframe = true;
+            }
+            if (video_resync_.exchange(false)) {
+                jitter_.require_keyframe(&want_keyframe);
+                decoder_flush_.store(true, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> video_lock(video_mutex_);
                     video_queue_.clear();
+                    stream_gen_.fetch_add(1, std::memory_order_relaxed);
                 }
-                jitter_.reset();
-                want_keyframe = true;
-                log("video queue overflow: waiting for a clean IDR");
             }
             if (want_keyframe) request_keyframe_locked();
         }
@@ -2063,6 +2163,7 @@ void Engine::decode_loop() {
             video_queue_.pop_front();
             gen = stream_gen_.load(std::memory_order_relaxed);
         }
+        if (decoder_flush_.exchange(false)) video_.flush();
         Uint64 decode_started = SDL_GetTicks64();
         bool decoded = video_.decode(unit.data(), unit.size());
         uint32_t decode_ms =
@@ -2143,6 +2244,7 @@ void Engine::decode_loop() {
         // (throttled) instead of staying blocky until the next periodic IDR.
         if (video_.take_error()) {
             decode_errors_.fetch_add(1, std::memory_order_relaxed);
+            video_resync_.store(true, std::memory_order_relaxed);
             request_keyframe();
         }
         // Garbage in, nothing out (#45): ffmpeg swallows corrupt AUs with
@@ -2284,14 +2386,18 @@ SDL_Texture* Engine::pump_video() {
             video_queue_.pop_front();
             gen = stream_gen_.load(std::memory_order_relaxed);
         }
+        if (decoder_flush_.exchange(false)) video_.flush();
         if (video_.decode(unit.data(), unit.size()) && !got_frame_ &&
             gen == stream_gen_.load(std::memory_order_relaxed)) {
             got_frame_ = true;
             state_ = EngineState::Streaming;
             resuming_ = false;  // replacement session delivered
         }
+        if (video_.take_error()) {
+            video_resync_.store(true, std::memory_order_relaxed);
+            request_keyframe();
+        }
     }
-    if (video_.take_error()) request_keyframe();
     return got_frame_ ? video_.texture() : nullptr;
 #endif
 }
