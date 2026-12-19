@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/core/auth.hpp"
 #include "../src/core/catalog.hpp"
 #include "../src/core/session.hpp"
 #include "../src/core/xcloud_protocol.hpp"
@@ -131,6 +132,22 @@ void test_input() {
     EXPECT(packet_sequence(again) == 2);
 }
 
+void test_preferred_region() {
+    gnx::EndpointCredentials credentials;
+    credentials.host = "https://default.example";
+    credentials.regions.push_back(
+        {"default", "https://default.example", true});
+    credentials.regions.push_back(
+        {"other", "https://other.example", false});
+
+    EXPECT(!gnx::apply_preferred_region(credentials, ""));
+    EXPECT(credentials.host == "https://default.example");
+    EXPECT(gnx::apply_preferred_region(credentials, "https://other.example"));
+    EXPECT(credentials.host == "https://other.example");
+    EXPECT(!gnx::apply_preferred_region(credentials, "https://missing.example"));
+    EXPECT(credentials.host == "https://other.example");
+}
+
 void test_teredo() {
     std::string ipv4;
     int port = 0;
@@ -162,6 +179,7 @@ int main() {
     test_merge_ads();
     test_sdp();
     test_input();
+    test_preferred_region();
     test_teredo();
     if (g_fails) {
         std::fprintf(stderr, "%d check(s) failed\n", g_fails);

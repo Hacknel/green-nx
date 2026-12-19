@@ -27,7 +27,7 @@ with audio and full controller input.
 - **Ad-supported streaming** for free-to-play titles: no subscription needed.
   Sessions are capped by the server, and the console tells you before you start
 - **Remote play** from an Xbox linked to the account, when the Switch and the
-  console are on the same network
+  console are on the same network. A failed live connection says so
 - **Region bypass** in Settings: sends a supported-region address so an account
   outside the officially supported countries can reach xCloud. Use at your own
   risk
@@ -37,9 +37,15 @@ with audio and full controller input.
   **zero-copy GPU rendering** (deko3d) — the decoded surface goes straight
   from the decoder to the screen
 - Opus audio, 60 fps video, three quality tiers. The client identifies itself
-  as Android for 720p, Windows for 1080p, and Samsung TV for 1080p HQ
-- Optional **debug HUD** with resolution, frame rate, bitrate, packet loss,
-  and audio buffer
+  as Android for 720p, Windows for 1080p, and Samsung TV for 1080p HQ.
+  Video stays H.264
+- Optional **stream budget**: Full keeps the tier bitrate and 60 fps.
+  Balanced lowers the requested bitrate. Battery also asks for 30 fps
+- Optional **streaming region**. Automatic keeps the region Xbox marks as
+  default. Another region is used on the next stream only when that login
+  still offers it
+- Optional **debug HUD** with resolution, codec, frame rate, bitrate, packet
+  loss, audio buffer, and audio underruns
 
 ## Requirements
 
@@ -74,8 +80,9 @@ with audio and full controller input.
 
 Stream quality (720p / 1080p / 1080p high bitrate), button layout, vibration,
 region bypass, game language, volume, video pacing, sharpness, stick deadzone,
-Xbox button, preferred source when a console is linked, debug HUD, library
-order, library A button, accounts, and sign out.
+Xbox button, stream budget, streaming region, preferred source when a console
+is linked, debug HUD, library order, library A button, accounts, and sign out.
+Silent library failures are appended to `library-log.txt` on the SD card.
 
 ## Build
 

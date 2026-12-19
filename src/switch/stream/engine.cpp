@@ -58,13 +58,24 @@ struct TierProfile {
     int width, height, bitrate_kbps, fps;
 };
 
-TierProfile tier_profile(QualityTier tier) {
+TierProfile tier_profile(QualityTier tier, int budget) {
+    TierProfile profile;
     switch (tier) {
-        case QualityTier::P720: return {1280, 720, 10000, 60};
-        case QualityTier::P1080: return {1920, 1080, 20000, 60};
-        case QualityTier::P1080HQ: return {1920, 1080, 30000, 60};
+        case QualityTier::P720: profile = {1280, 720, 10000, 60}; break;
+        case QualityTier::P1080: profile = {1920, 1080, 20000, 60}; break;
+        case QualityTier::P1080HQ: profile = {1920, 1080, 30000, 60}; break;
+        default: profile = {1920, 1080, 20000, 60}; break;
     }
-    return {1920, 1080, 20000, 60};
+    // Full leaves the tier untouched. The other budgets only change what the
+    // client asks the server for; the decoder and the H.264 path stay as they
+    // are, so an unrecognised budget falls back to Full.
+    if (budget == 1) {
+        profile.bitrate_kbps = profile.bitrate_kbps * 3 / 4;
+    } else if (budget == 2) {
+        profile.bitrate_kbps = profile.bitrate_kbps / 2;
+        profile.fps = 30;
+    }
+    return profile;
 }
 
 // Extract "candidate:..." lines from a local SDP for the /ice POST.
@@ -526,7 +537,12 @@ void Engine::handle_channel_message(uint16_t sid, const char* data,
                                tier_ == QualityTier::P720     ? "720"
                                : tier_ == QualityTier::P1080  ? "1080"
                                                               : "1080HQ"));
-            TierProfile profile = tier_profile(tier_);
+            TierProfile profile = tier_profile(tier_, stream_budget_);
+            log("stream budget " + std::to_string(stream_budget_) + " " +
+                std::to_string(profile.width) + "x" +
+                std::to_string(profile.height) + " " +
+                std::to_string(profile.fps) + "fps " +
+                std::to_string(profile.bitrate_kbps) + "kbps H.264");
             for (const std::string& message : xcloud::startup_messages(
                      profile.width, profile.height, profile.bitrate_kbps,
                      profile.fps))
@@ -638,7 +654,10 @@ void Engine::worker() {
         // its own failure rather than a silent fall back to a session the
         // backend would refuse.
         if (ad_supported_ && !home && !creds.cloud_f2p) {
-            log("xgpuwebf2p login unavailable");
+            log("xgpuwebf2p login unavailable" +
+                (creds.cloud_f2p_error.empty()
+                     ? std::string()
+                     : ": " + creds.cloud_f2p_error));
             fail("Ad-supported streaming is not available for this account");
             return;
         }
@@ -650,6 +669,10 @@ void Engine::worker() {
         } else {
             cloud_ = creds.cloud;
         }
+        if (apply_preferred_region(cloud_, preferred_region_))
+            log("using preferred streaming region " + cloud_.host);
+        else if (!preferred_region_.empty())
+            log("preferred streaming region unavailable, using " + cloud_.host);
         // Without a host every request goes out as a bare path, which curl
         // rejects as a malformed URL -- a useless error for the one thing that
         // actually went wrong: the remote-play login did not come back.
@@ -1440,7 +1463,8 @@ bool Engine::run_peer(GssvSession& session) {
                             peer_, fraction, cumulative, highest_ext, 0);
                         peer_connection_send_remb(
                             peer_,
-                            static_cast<uint32_t>(tier_profile(tier_).bitrate_kbps) *
+                            static_cast<uint32_t>(
+                                tier_profile(tier_, stream_budget_).bitrate_kbps) *
                                 1000u);
                     }
                 }
@@ -1457,7 +1481,9 @@ bool Engine::run_peer(GssvSession& session) {
                 prev_hud_bytes = vb;
                 prev_hud_time = now;
                 float loss_pct = static_cast<float>(fraction) * 100.0f / 255.0f;
-                dk_video_.set_net_stats(mbps, loss_pct, audio_.stats().queue_ms);
+                auto audio_stats = audio_.stats();
+                dk_video_.set_net_stats(mbps, loss_pct, audio_stats.queue_ms,
+                                        audio_stats.underruns);
 #endif
             }
         }

@@ -67,10 +67,12 @@ public:
 
     // Live network stats for the HUD, fed once per second from the streaming
     // worker thread (stored atomically; read on the render thread).
-    void set_net_stats(float mbps, float loss_pct, int buffer_ms) {
+    void set_net_stats(float mbps, float loss_pct, int buffer_ms,
+                       uint32_t underruns) {
         net_mbps_.store(mbps, std::memory_order_relaxed);
         net_loss_.store(loss_pct, std::memory_order_relaxed);
         net_buffer_ms_.store(buffer_ms, std::memory_order_relaxed);
+        net_underruns_.store(underruns, std::memory_order_relaxed);
         net_valid_.store(true, std::memory_order_relaxed);
     }
 
@@ -198,6 +200,7 @@ private:
     std::atomic<float> net_mbps_{0.0f};   // set by Engine worker, read by update_hud
     std::atomic<float> net_loss_{0.0f};
     std::atomic<int> net_buffer_ms_{0};
+    std::atomic<uint32_t> net_underruns_{0};
     std::atomic<bool> net_valid_{false};
 };
 

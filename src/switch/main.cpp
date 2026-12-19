@@ -84,7 +84,7 @@ std::string user_path(const char* leaf) {
 // Files that belong to an account rather than to the console.
 const char* const kAccountFiles[] = {"tokens.json", "games.json",
                                      "consoles.json", "favorites.json",
-                                     "history.json"};
+                                     "history.json", "regions.json"};
 
 void make_account_dir(const std::string& id) {
     mkdir((std::string(kDataDir) + "/users").c_str(), 0755);
@@ -294,6 +294,12 @@ struct Settings {
     int nexus = 0;      // Xbox guide button combo: index into kNexusLabels
     int sort = 0;       // library grid order: 0=A to Z, 1=newest release first
     int quick_launch = 0;  // library A: 0=open details, 1=play now (B: details)
+    // 0=Full keeps the current bitrate and 60 fps. 1=Balanced lowers bitrate.
+    // 2=Battery also asks for 30 fps. The codec stays H.264.
+    int stream_budget = 0;
+    // Empty uses the region Xbox marks as default. Otherwise a GSSV base URI
+    // from the last login, applied only when that offering still lists it.
+    std::string stream_region;
 };
 
 constexpr int kLanguageCount = 30;
@@ -400,6 +406,7 @@ struct App {
     int detail_index = -1;   // games[] index shown in Scene::Detail
     int detail_cursor = 0;   // 0 = Play, 1 = favorite, 2 = Play on... (if any)
     std::vector<HomeConsole> consoles;  // linked Xboxes; empty = hide feature
+    std::vector<ServerRegion> regions;  // cloud regions from the last login
     bool launching_home = false;        // what the current stream targets
     int console_cursor = 0;             // selected console (list + launches)
     int pick_cursor = 0;                // SourcePicker: 0 xCloud, 1 your Xbox
@@ -447,6 +454,8 @@ Settings load_settings() {
     settings.nexus = std::clamp(data.value("nexus", 0), 0, kNexusModes - 1);
     settings.sort = std::clamp(data.value("sort", 0), 0, 1);
     settings.quick_launch = std::clamp(data.value("quick_launch", 0), 0, 1);
+    settings.stream_budget = std::clamp(data.value("stream_budget", 0), 0, 2);
+    settings.stream_region = data.value("stream_region", "");
     return settings;
 }
 
@@ -465,7 +474,55 @@ void save_settings(const Settings& settings) {
                 {"deadzone", settings.deadzone},
                 {"nexus", settings.nexus},
                 {"sort", settings.sort},
-                {"quick_launch", settings.quick_launch}}.dump(2);
+                {"quick_launch", settings.quick_launch},
+                {"stream_budget", settings.stream_budget},
+                {"stream_region", settings.stream_region}}.dump(2);
+}
+
+std::vector<ServerRegion> load_regions() {
+    std::vector<ServerRegion> regions;
+    std::ifstream in(user_path("regions.json"));
+    if (!in) return regions;
+    json data = json::parse(in, nullptr, false);
+    if (!data.is_array()) return regions;
+    for (const json& item : data) {
+        ServerRegion region;
+        region.name = item.value("name", "");
+        region.base_uri = item.value("base_uri", "");
+        region.is_default = item.value("is_default", false);
+        if (!region.base_uri.empty()) regions.push_back(std::move(region));
+    }
+    return regions;
+}
+
+void save_regions(const std::vector<ServerRegion>& regions) {
+    json data = json::array();
+    for (const ServerRegion& region : regions) {
+        data.push_back({{"name", region.name},
+                        {"base_uri", region.base_uri},
+                        {"is_default", region.is_default}});
+    }
+    std::ofstream out(user_path("regions.json"), std::ios::trunc);
+    out << data.dump(2);
+}
+
+void append_library_log(const std::string& line) {
+    if (line.empty()) return;
+    if (FILE* f = std::fopen(data_path("library-log.txt").c_str(), "a")) {
+        std::fprintf(f, "%s\n", line.c_str());
+        std::fclose(f);
+    }
+}
+
+struct App;
+
+std::string stream_region_label(const App& app) {
+    if (app.settings.stream_region.empty()) return "Automatic";
+    for (const ServerRegion& region : app.regions) {
+        if (region.base_uri == app.settings.stream_region)
+            return region.name.empty() ? region.base_uri : region.name;
+    }
+    return "Automatic";
 }
 
 // Streamed console's system language (BCP-47). Games without an in-game
@@ -684,6 +741,7 @@ void start_library_load(App& app, bool force_refresh) {
                 if (!cached.empty()) {
                     app.games = std::move(cached);
                     app.consoles = load_consoles_cache();
+                    app.regions = load_regions();
                     app.load_state = 1;
                     return;
                 }
@@ -692,6 +750,11 @@ void start_library_load(App& app, bool force_refresh) {
             StreamingCredentials credentials =
                 app.auth->fetch_streaming_credentials();
             app.cloud_error = credentials.cloud_error;
+            app.regions = credentials.cloud.regions;
+            save_regions(app.regions);
+            if (!credentials.cloud_f2p && !credentials.cloud_f2p_error.empty())
+                append_library_log("xgpuwebf2p login: " +
+                                   credentials.cloud_f2p_error);
             app.status = "Loading your library...";
             Http http;
             // Linked consoles for xHome remote play. Non-fatal: no consoles
@@ -734,8 +797,10 @@ void start_library_load(App& app, bool force_refresh) {
                     try {
                         merge_ad_supported(
                             games, fetch_catalog(http, *credentials.cloud_f2p));
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& error) {
                         // Leave the cloud catalog as it is.
+                        append_library_log(std::string("ad catalog merge: ") +
+                                           error.what());
                     }
                 }
             }
@@ -750,7 +815,10 @@ void start_library_load(App& app, bool force_refresh) {
                          std::to_string(games.size()) + ".";
             // Only the playable ones: the full catalog would be ~130 MB of
             // store metadata. The rest resolve lazily as search surfaces them.
-            fetch_names(http, playable);
+            std::string name_failures;
+            fetch_names(http, playable, "US", "en-US", &name_failures);
+            if (!name_failures.empty())
+                append_library_log("store names:\n" + name_failures);
             // Playable first, alphabetically -- that block is the library
             // grid. Catalog-only titles follow, ordered by id, and are only
             // ever reached through search.
@@ -815,6 +883,7 @@ void switch_account(App& app, const std::string& id) {
     app.games.clear();
     app.visible.clear();
     app.consoles.clear();
+    app.regions = load_regions();
     if (app.names) app.names->reset();  // lookups belong to the old account
     app.favorites = load_id_list("favorites.json");
     app.history = load_id_list("history.json");
@@ -1181,6 +1250,7 @@ const char* kTabNames[kTabCount] = {"All games", "Favorites", "History",
                                     "Consoles"};
 
 const char* kQualityLabels[3] = {"720p", "1080p", "1080p high bitrate"};
+const char* kBudgetLabels[3] = {"Full", "Balanced", "Battery"};
 const char* kSortLabels[2] = {"A to Z", "Newest release"};
 const char* kQuickLaunchLabels[2] = {"Open details", "Play now"};
 const char* kMappingLabels[2] = {"Positional (Switch A = Xbox B)",
@@ -1222,6 +1292,8 @@ void launch_stream(App& app, bool home) {
     app.engine->set_pacing(app.settings.smooth ? stream::VideoPacing::Smooth
                                                : stream::VideoPacing::Steady);
     app.engine->set_sharpness(app.settings.sharpness);
+    app.engine->set_stream_budget(app.settings.stream_budget);
+    app.engine->set_preferred_region(app.settings.stream_region);
     app.engine->set_debug_hud(app.settings.debug_hud != 0);
     if (app.launching_home)
         app.engine->start_home(selected_console(app).server_id, tier, locale);
@@ -1806,6 +1878,8 @@ void draw_settings(App& app) {
         {"Sharpness", kSharpnessLabels[app.settings.sharpness]},
         {"Stick deadzone", kDeadzoneLabels[app.settings.deadzone]},
         {"Xbox button", kNexusLabels[app.settings.nexus]},
+        {"Stream budget", kBudgetLabels[app.settings.stream_budget]},
+        {"Streaming region", stream_region_label(app)},
     };
     if (!app.consoles.empty())
         rows.push_back({"Preferred source",
@@ -1901,8 +1975,16 @@ void draw_settings(App& app) {
         line2 = "date. That is not when it joined Game Pass.";
     } else if (app.settings_cursor == accounts_row - 3) {
         line1 = "On-screen overlay with live stream stats (resolution, FPS,";
-        line2 = "bitrate, loss). Toggle in-game by holding ZL + ZR + −.";
+        line2 = "bitrate, loss, codec, audio underruns). ZL + ZR + − toggles it.";
     } else switch (app.settings_cursor) {
+        case 10:
+            line1 = "Full keeps today's bitrate and 60 fps. Balanced lowers";
+            line2 = "bitrate. Battery also asks for 30 fps. Video stays H.264.";
+            break;
+        case 11:
+            line1 = "Automatic uses the region Xbox marks as default. Another";
+            line2 = "choice applies on the next stream, if that login offers it.";
+            break;
         case 5:
             line1 = "Output volume for streamed audio — raise it if the stream";
             line2 = "sounds quiet even with the console at full volume.";
@@ -1923,7 +2005,7 @@ void draw_settings(App& app) {
             line1 = "Which combo presses the Xbox guide button. L3 + R3";
             line2 = "conflicts with games that use both stick clicks.";
             break;
-        case 10:
+        case 12:
             line1 = "Where Play launches games: xCloud (cloud servers) or";
             line2 = "remote play from your own console over your network.";
             break;
@@ -2111,7 +2193,11 @@ std::string friendly_error(const std::string& raw) {
     if (has("agentcommanderror"))
         return "Your console didn't accept the session. Make sure it's on (or "
                "in Instant-on) and try again.";
-    if (has("401") || has("403") || has("unauthorized") || has("token"))
+    if (has("devicetypenotallowed"))
+        return "This game refused the device type green-nx presents. Try "
+               "another quality tier, or play it on a supported device.";
+    if (has("401") || has("403") || has("unauthorized") ||
+        has("token refresh") || has("refresh token") || has("not signed in"))
         return "Sign-in expired or was rejected. Try signing in again.";
     return raw;
 }
@@ -2223,8 +2309,12 @@ void draw_stream(App& app, SDL_Joystick* joystick) {
 
     if (state == stream::EngineState::Failed) {
         SDL_Rect card = {460, 250, 1000, 460};
-        draw_error_card(app, card, "Stream failed",
-                        app.engine->error(),
+        std::string message = app.engine->error();
+        if (app.launching_home &&
+            message.find("WebRTC connection failed") != std::string::npos)
+            message = "Remote play could not open a live connection. The "
+                      "Switch and the Xbox need to be on the same network.";
+        draw_error_card(app, card, "Stream failed", message,
                         app.launch_game.name.empty() ? app.launch_game.title_id
                                                      : app.launch_game.name,
                         true);
@@ -2630,6 +2720,7 @@ int main(int argc, char** argv) {
     app.auth = std::make_unique<XboxAuth>(user_path("tokens.json"));
     app.auth->set_abort_flag(&app.abort_http);
     app.settings = load_settings();
+    app.regions = load_regions();
     app.favorites = load_id_list("favorites.json");
     app.history = load_id_list("history.json");
     {
@@ -2960,10 +3051,10 @@ int main(int argc, char** argv) {
 
             case Scene::Settings: {
                 // Row order: quality, mapping, vibration, region, language,
-                // volume, pacing, sharpness, deadzone, Xbox button, [source
-                // when a console is linked], Debug HUD, library order,
-                // library A button, accounts, sign out.
-                int hud_row = app.consoles.empty() ? 10 : 11;
+                // volume, pacing, sharpness, deadzone, Xbox button, stream
+                // budget, streaming region, [source when a console is linked],
+                // Debug HUD, library order, library A button, accounts, sign out.
+                int hud_row = app.consoles.empty() ? 12 : 13;
                 int sort_row = hud_row + 1;
                 int quick_row = hud_row + 2;
                 int accounts_row = hud_row + 3;
@@ -3045,10 +3136,26 @@ int main(int argc, char** argv) {
                         app.settings.nexus =
                             (app.settings.nexus + direction + kNexusModes) %
                             kNexusModes;
+                    else if (app.settings_cursor == 10)
+                        app.settings.stream_budget =
+                            (app.settings.stream_budget + direction + 3) % 3;
+                    else if (app.settings_cursor == 11) {
+                        int count = 1 + static_cast<int>(app.regions.size());
+                        int index = 0;
+                        for (int i = 0; i < static_cast<int>(app.regions.size());
+                             ++i) {
+                            if (app.regions[i].base_uri ==
+                                app.settings.stream_region)
+                                index = i + 1;
+                        }
+                        index = (index + direction + count) % count;
+                        app.settings.stream_region =
+                            index == 0 ? "" : app.regions[index - 1].base_uri;
+                    }
                     // "Preferred source" only exists with a linked console;
                     // Debug HUD sits right after it either way. Accounts and
                     // Sign out are A-rows, handled above.
-                    else if (!app.consoles.empty() && app.settings_cursor == 10)
+                    else if (!app.consoles.empty() && app.settings_cursor == 12)
                         app.settings.source =
                             (app.settings.source + direction + 3) % 3;
                     else if (app.settings_cursor == hud_row)
