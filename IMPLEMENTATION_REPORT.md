@@ -4,7 +4,12 @@
 **Rama:** `cursor/h264-stream-integrity-918d`  
 **Versión del fork:** `v1.0.31pre4`  
 **Base upstream:** `v1.0.31pre2`  
-**Base de este cambio:** `v1.0.31pre3` (`475e2573`)
+**Base de este cambio:** `v1.0.31pre3` (`475e2573`)  
+**Commit de código:** `948b5804f3d586a5a5d81a637a84afa692d6816f`  
+**Build embebido:** `948b580`  
+**NRO:** `/workspace/green-nx.nro`  
+**Tamaño:** 23 327 771 bytes  
+**SHA-256:** `4d7e5cd8caf038d393180aaea0515426dd9aae25158170958601f27fb9b87847`
 
 No se afirma 60 FPS estables. Este NRO no se ha vuelto a ejecutar en la Switch.
 
@@ -84,6 +89,6 @@ Una pérdida que el NACK no recupera dentro de 200 ms sigue descartando el frame
 
 | Prueba | Resultado |
 | --- | --- |
-| `make -f Makefile.pc test` | host tests y decoder reinit |
-| `make -f Makefile.pc` | harness PC |
-| Build Switch | `green-nx.nro` |
+| `make -f Makefile.pc test` | `host tests passed` y `decoder reinit passed` |
+| `make -f Makefile.pc` | harness PC construido |
+| Build Switch | `green-nx.nro` generado, build `948b580` |
