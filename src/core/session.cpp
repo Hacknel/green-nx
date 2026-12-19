@@ -84,6 +84,8 @@ void throw_on_exchange_error(const json& value, const char* label) {
                                  value.dump().substr(0, 400));
 }
 
+}  // namespace
+
 // A Teredo IPv6 address (RFC 4380) embeds the node's public IPv4 address and
 // UDP port, both bit-inverted. xCloud advertises its real media endpoint this
 // way; decode it to a plain IPv4 host we can actually reach. Mirrors
@@ -115,8 +117,6 @@ bool decode_teredo(const std::string& addr, std::string* ipv4, int* port) {
             std::to_string(bytes[2]) + "." + std::to_string(bytes[3]);
     return true;
 }
-
-}  // namespace
 
 GssvSession::GssvSession(Http& http, EndpointCredentials credentials,
                          QualityTier tier, std::string locale)

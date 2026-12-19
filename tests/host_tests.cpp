@@ -1,0 +1,172 @@
+// Host tests for the green-nx core. No Switch, no network.
+// Build and run: make -f Makefile.pc test && ./build/pc/host-tests
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "../src/core/catalog.hpp"
+#include "../src/core/session.hpp"
+#include "../src/core/xcloud_protocol.hpp"
+
+namespace {
+
+int g_fails = 0;
+
+void expect(bool ok, const char* expr, const char* file, int line) {
+    if (ok) return;
+    std::fprintf(stderr, "FAIL %s:%d: %s\n", file, line, expr);
+    ++g_fails;
+}
+
+#define EXPECT(expr) expect(static_cast<bool>(expr), #expr, __FILE__, __LINE__)
+
+gnx::Game named(const char* title_id, const char* name) {
+    gnx::Game game;
+    game.title_id = title_id;
+    game.name = name;
+    return game;
+}
+
+uint32_t packet_sequence(const std::vector<uint8_t>& packet) {
+    return static_cast<uint32_t>(packet[2]) |
+           (static_cast<uint32_t>(packet[3]) << 8) |
+           (static_cast<uint32_t>(packet[4]) << 16) |
+           (static_cast<uint32_t>(packet[5]) << 24);
+}
+
+void test_search() {
+    EXPECT(gnx::search_key("Forza Horizon 5!") == "forzahorizon5");
+    EXPECT(gnx::search_key("ASSASSIN'S CREED") == "assassinscreed");
+    EXPECT(gnx::search_key("") == "");
+
+    gnx::Game forza = named("FORZAHORIZON5", "Forza Horizon 5");
+    EXPECT(gnx::matches_query(forza, ""));
+    EXPECT(gnx::matches_query(forza, gnx::search_key("forza horizon")));
+    EXPECT(gnx::matches_query(forza, gnx::search_key("FORZA")));
+    EXPECT(!gnx::matches_query(forza, gnx::search_key("halo")));
+
+    // Name still unresolved: the title id is enough to match.
+    gnx::Game pending = named("FORZAHORIZON5", "");
+    EXPECT(gnx::matches_query(pending, gnx::search_key("forza horizon")));
+}
+
+void test_merge_ads() {
+    gnx::Game owned = named("HALOINFINITE", "Halo Infinite");
+    owned.owned = true;
+    owned.in_subscription = true;
+
+    gnx::Game fortnite = named("FORTNITE", "Fortnite");
+    fortnite.ad_granted = true;
+    fortnite.max_session_secs = 3600;
+
+    gnx::Game skipped = named("NOTGRANTED", "Not Granted");
+
+    std::vector<gnx::Game> catalog = {owned};
+    gnx::Game owned_ad = owned;
+    owned_ad.ad_granted = true;
+    gnx::merge_ad_supported(catalog, {owned_ad, fortnite, skipped});
+
+    EXPECT(catalog.size() == 2);
+    const gnx::Game* halo = nullptr;
+    const gnx::Game* free_game = nullptr;
+    for (const gnx::Game& game : catalog) {
+        if (game.title_id == "HALOINFINITE") halo = &game;
+        if (game.title_id == "FORTNITE") free_game = &game;
+    }
+    EXPECT(halo != nullptr);
+    EXPECT(free_game != nullptr);
+    if (halo) {
+        EXPECT(halo->owned);
+        EXPECT(halo->in_subscription);
+        EXPECT(halo->ad_playable);
+        EXPECT(!halo->needs_ad_offering());
+    }
+    if (free_game) {
+        EXPECT(free_game->playable());
+        EXPECT(free_game->needs_ad_offering());
+        EXPECT(!free_game->owned);
+        EXPECT(!free_game->in_subscription);
+        EXPECT(free_game->max_session_secs == 3600);
+    }
+}
+
+void test_sdp() {
+    const std::string stereo =
+        "a=fmtp:111 minptime=10;useinbandfec=1\r\n";
+    const std::string once = gnx::sdp_force_stereo(stereo);
+    EXPECT(once.find("useinbandfec=1;stereo=1") != std::string::npos);
+    EXPECT(gnx::sdp_force_stereo(once) == once);
+
+    const std::string no_fec = "a=fmtp:111 minptime=10\r\n";
+    EXPECT(gnx::sdp_force_stereo(no_fec) == no_fec);
+
+    const std::string caps = "a=fmtp:96 max-fs=3600;max-mbps=108000\r\n";
+    const std::string scaled = gnx::sdp_scale_video_caps_1080(caps);
+    EXPECT(scaled.find("max-fs=8160") != std::string::npos);
+    EXPECT(scaled.find("max-mbps=489600") != std::string::npos);
+    EXPECT(scaled.find("max-fs=3600") == std::string::npos);
+
+    const std::string other = "a=fmtp:96 max-fs=100;max-mbps=100\r\n";
+    EXPECT(gnx::sdp_scale_video_caps_1080(other) == other);
+}
+
+void test_input() {
+    gnx::xcloud::InputSerializer input;
+    EXPECT(input.sequence() == 0);
+
+    std::vector<uint8_t> first = input.client_metadata();
+    EXPECT(input.sequence() == 1);
+    EXPECT(packet_sequence(first) == 1);
+
+    gnx::xcloud::GamepadFrame pad;
+    std::vector<uint8_t> second = input.gamepad_packet(pad, 16.0);
+    EXPECT(input.sequence() == 2);
+    EXPECT(packet_sequence(second) == 2);
+
+    input.rollback_sequence();
+    EXPECT(input.sequence() == 1);
+    std::vector<uint8_t> again = input.gamepad_packet(pad, 16.0);
+    EXPECT(packet_sequence(again) == 2);
+}
+
+void test_teredo() {
+    std::string ipv4;
+    int port = 0;
+    // 192.0.2.45, UDP port 40000, both fields bit-inverted in the address.
+    EXPECT(gnx::decode_teredo("2001:0000:4136:e378:8000:63bf:3fff:fdd2", &ipv4,
+                              &port));
+    EXPECT(ipv4 == "192.0.2.45");
+    EXPECT(port == 40000);
+
+    ipv4 = "unchanged";
+    port = -1;
+    // Compressed or shortened forms do not have eight colon-separated groups.
+    EXPECT(!gnx::decode_teredo("2001:0:4136:e378:8000:63bf:fdd2", &ipv4,
+                               &port));
+    EXPECT(!gnx::decode_teredo("2001::1", &ipv4, &port));
+    EXPECT(!gnx::decode_teredo("2002:0000:4136:e378:8000:63bf:3fff:fdd2", &ipv4,
+                               &port));
+    EXPECT(!gnx::decode_teredo("2001:0000:4136:e378:8000:63bf:3fff:fdd", &ipv4,
+                               &port));
+    EXPECT(!gnx::decode_teredo("192.0.2.45", &ipv4, &port));
+    EXPECT(ipv4 == "unchanged");
+    EXPECT(port == -1);
+}
+
+}  // namespace
+
+int main() {
+    test_search();
+    test_merge_ads();
+    test_sdp();
+    test_input();
+    test_teredo();
+    if (g_fails) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_fails);
+        return 1;
+    }
+    std::printf("host tests passed\n");
+    return 0;
+}
