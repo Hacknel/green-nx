@@ -65,6 +65,8 @@ public:
     void start(const std::string& title_id, QualityTier tier,
                const std::string& locale = "en-US",
                bool ad_supported = false);
+    void set_launch_title(std::string name, bool owned, bool subscription,
+                          bool ad_playable);
     // Remote play from your own console (xhome offering): the target is the
     // console's serverId; the game is whatever the console runs.
     void start_home(const std::string& server_id, QualityTier tier,
@@ -231,6 +233,24 @@ private:
     std::atomic<bool> first_presented_{false};
     uint64_t peak_used_memory_ = 0;
     float last_loss_pct_ = 0;
+    std::string launch_name_;
+    bool launch_owned_ = false;
+    bool launch_subscription_ = false;
+    bool launch_ad_playable_ = false;
+    std::atomic<uint32_t> pace_repeat_total_{0};
+    std::atomic<uint32_t> pace_skip_total_{0};
+    std::atomic<uint32_t> decode_ms_max_{0};
+    std::atomic<uint64_t> decode_ms_sum_{0};
+    std::atomic<uint32_t> decode_gap_max_ms_{0};
+    std::atomic<uint32_t> present_ms_max_{0};
+    std::atomic<uint32_t> video_arrival_max_ms_{0};
+    std::atomic<uint32_t> video_jitter_ms_{0};
+    std::atomic<uint32_t> audio_arrival_max_ms_{0};
+    Uint64 last_video_arrival_ = 0;
+    Uint64 last_audio_arrival_ = 0;
+    uint32_t last_video_rtp_ts_ = 0;
+    bool have_video_rtp_ts_ = false;
+    int32_t video_jitter_q4_ = 0;
 public:
     void log(const std::string& line);  // also used by the libpeer log sink
     void note_present(uint32_t present_ms);

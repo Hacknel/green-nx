@@ -149,10 +149,21 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
     }
     std::string line =
         "video packets=" + std::to_string(video.packets) +
-        " frames=" + std::to_string(video.frames) +
+        " frames_rx=" + std::to_string(video.frames) +
         " decoded=" + std::to_string(decoded_frames_.load()) +
         " presented=" + std::to_string(presented_frames_.load()) +
+        " repeated=" + std::to_string(pace_repeat_total_.load()) +
+        " skipped=" + std::to_string(pace_skip_total_.load()) +
         " dropped=" + std::to_string(video.dropped) +
+        " arrival_max_ms=" + std::to_string(video_arrival_max_ms_.load()) +
+        " jitter_ms=" + std::to_string(video_jitter_ms_.load()) +
+        " decode_avg_ms=" +
+        std::to_string(decoded_frames_.load()
+                           ? decode_ms_sum_.load() / decoded_frames_.load()
+                           : 0) +
+        " decode_max_ms=" + std::to_string(decode_ms_max_.load()) +
+        " decode_gap_max_ms=" + std::to_string(decode_gap_max_ms_.load()) +
+        " present_max_ms=" + std::to_string(present_ms_max_.load()) +
         " nacks=" + std::to_string(video.nacks) +
         " pli=" + std::to_string(pli_sent_.load()) +
         " idr_waits=" + std::to_string(video.resyncs) +
@@ -168,7 +179,13 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
         " discarded=" + std::to_string(audio.discarded) +
         " overflow=" + std::to_string(audio.overflow) +
         " underruns=" + std::to_string(audio.underruns) +
-        " buffer_ms=" + std::to_string(audio.queue_ms);
+        " buffer_ms=" + std::to_string(audio.queue_ms) +
+        " inbox=" + std::to_string(audio.inbox) +
+        " ema_ms=" + std::to_string(audio.ema_ms) +
+        " adj_ppm=" + std::to_string(audio.adj_ppm) +
+        " underrun_queue_ms=" + std::to_string(audio.underrun_queue_ms) +
+        " audio_decode_gap_ms=" + std::to_string(audio.decode_gap_ms) +
+        " audio_arrival_max_ms=" + std::to_string(audio_arrival_max_ms_.load());
 #ifdef __SWITCH__
     u64 used = 0, total = 0;
     if (R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize,
@@ -186,6 +203,14 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
                 : " mode=handheld";
 #endif
     debug_report_sample(line);
+}
+
+void Engine::set_launch_title(std::string name, bool owned, bool subscription,
+                              bool ad_playable) {
+    launch_name_ = std::move(name);
+    launch_owned_ = owned;
+    launch_subscription_ = subscription;
+    launch_ad_playable_ = ad_playable;
 }
 
 void Engine::start(const std::string& title_id, QualityTier tier,
@@ -230,6 +255,8 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
     g_log_engine = this;
     gnx_peer_log_set([](const char* line) {
         if (g_log_engine) g_log_engine->log(std::string("  peer| ") + line);
+        if (line && std::strstr(line, "SO_RCVBUF"))
+            debug_report_event("socket", line);
     });
     const char* tier_name = tier == QualityTier::P720      ? "720p/android"
                             : tier == QualityTier::P1080   ? "1080p/windows"
@@ -245,6 +272,19 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
     decoded_frames_ = 0;
     presented_frames_ = 0;
     decode_errors_ = 0;
+    pace_repeat_total_ = 0;
+    pace_skip_total_ = 0;
+    decode_ms_max_ = 0;
+    decode_ms_sum_ = 0;
+    decode_gap_max_ms_ = 0;
+    present_ms_max_ = 0;
+    video_arrival_max_ms_ = 0;
+    video_jitter_ms_ = 0;
+    audio_arrival_max_ms_ = 0;
+    last_video_arrival_ = 0;
+    last_audio_arrival_ = 0;
+    have_video_rtp_ts_ = false;
+    video_jitter_q4_ = 0;
     StreamProfile asked = stream_profile(tier, stream_budget_);
     debug_report_event(
         "session",
@@ -257,6 +297,10 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
             " fps=" + std::to_string(asked.fps) +
             " bitrate_kbps=" + std::to_string(asked.bitrate_kbps) +
             " budget=" + std::to_string(stream_budget_) + " codec=H.264" +
+            " title_name=" + (launch_name_.empty() ? title_id : launch_name_) +
+            " owned=" + (launch_owned_ ? "yes" : "no") +
+            " subscription=" + (launch_subscription_ ? "yes" : "no") +
+            " ad_playable=" + (launch_ad_playable_ ? "yes" : "no") +
             " offer=" +
             (home_server_id_.empty()
                  ? (tier == QualityTier::P720
@@ -439,6 +483,34 @@ void Engine::on_video(uint8_t* data, size_t size, void* user) {
     self->video_bytes_.fetch_add(size, std::memory_order_relaxed);  // HUD bitrate
     if (!self->first_video_rtp_.exchange(true))
         debug_report_event("webrtc", "first video RTP");
+    Uint64 arrived = SDL_GetTicks64();
+    uint32_t gap_ms = 0;
+    if (self->last_video_arrival_ && arrived > self->last_video_arrival_) {
+        gap_ms = static_cast<uint32_t>(arrived - self->last_video_arrival_);
+        uint32_t prev = self->video_arrival_max_ms_.load(std::memory_order_relaxed);
+        if (gap_ms > prev)
+            self->video_arrival_max_ms_.store(gap_ms, std::memory_order_relaxed);
+    }
+    if (size >= 8 && self->have_video_rtp_ts_ && gap_ms > 0) {
+        uint32_t ts = (static_cast<uint32_t>(data[4]) << 24) |
+                      (static_cast<uint32_t>(data[5]) << 16) |
+                      (static_cast<uint32_t>(data[6]) << 8) | data[7];
+        int32_t rtp_delta = static_cast<int32_t>(ts - self->last_video_rtp_ts_);
+        int32_t transit = static_cast<int32_t>(gap_ms * 90) - rtp_delta;
+        if (transit < 0) transit = -transit;
+        self->video_jitter_q4_ += (transit - self->video_jitter_q4_) / 16;
+        self->video_jitter_ms_.store(
+            static_cast<uint32_t>(self->video_jitter_q4_ / 90),
+            std::memory_order_relaxed);
+        self->last_video_rtp_ts_ = ts;
+    } else if (size >= 8) {
+        self->last_video_rtp_ts_ =
+            (static_cast<uint32_t>(data[4]) << 24) |
+            (static_cast<uint32_t>(data[5]) << 16) |
+            (static_cast<uint32_t>(data[6]) << 8) | data[7];
+        self->have_video_rtp_ts_ = true;
+    }
+    self->last_video_arrival_ = arrived;
     bool want_keyframe = false;
     self->jitter_.receive(
         data, size, SDL_GetTicks64(),
@@ -485,6 +557,16 @@ void Engine::on_audio(uint8_t* data, size_t size, void* user) {
     self->last_media_ticks_.store(SDL_GetTicks64(), std::memory_order_relaxed);
     if (!self->first_audio_rtp_.exchange(true))
         debug_report_event("webrtc", "first audio RTP");
+    Uint64 audio_arrived = SDL_GetTicks64();
+    if (self->last_audio_arrival_ && audio_arrived > self->last_audio_arrival_) {
+        uint32_t gap =
+            static_cast<uint32_t>(audio_arrived - self->last_audio_arrival_);
+        uint32_t prev =
+            self->audio_arrival_max_ms_.load(std::memory_order_relaxed);
+        if (gap > prev)
+            self->audio_arrival_max_ms_.store(gap, std::memory_order_relaxed);
+    }
+    self->last_audio_arrival_ = audio_arrived;
     if (size < 12) return;
     uint8_t csrc_count = data[0] & 0x0F;
     bool has_extension = (data[0] & 0x10) != 0;
@@ -1965,9 +2047,13 @@ void Engine::decode_loop() {
         }
         Uint64 decode_started = SDL_GetTicks64();
         bool decoded = video_.decode(unit.data(), unit.size());
-        last_decode_ms_.store(
-            static_cast<uint32_t>(SDL_GetTicks64() - decode_started),
-            std::memory_order_relaxed);
+        uint32_t decode_ms =
+            static_cast<uint32_t>(SDL_GetTicks64() - decode_started);
+        last_decode_ms_.store(decode_ms, std::memory_order_relaxed);
+        decode_ms_sum_.fetch_add(decode_ms, std::memory_order_relaxed);
+        uint32_t decode_prev = decode_ms_max_.load(std::memory_order_relaxed);
+        if (decode_ms > decode_prev)
+            decode_ms_max_.store(decode_ms, std::memory_order_relaxed);
         if (decoded) {
             decoded_frames_.fetch_add(1, std::memory_order_relaxed);
             if (!first_decoded_.exchange(true))
@@ -1998,6 +2084,13 @@ void Engine::decode_loop() {
                         source_refresh_period_.store(2,
                                                      std::memory_order_relaxed);
                 }
+            }
+            if (last_decode_ticks_) {
+                uint32_t gap = static_cast<uint32_t>(decoded_at - last_decode_ticks_);
+                uint32_t gap_prev =
+                    decode_gap_max_ms_.load(std::memory_order_relaxed);
+                if (gap > gap_prev)
+                    decode_gap_max_ms_.store(gap, std::memory_order_relaxed);
             }
             last_decode_ticks_ = decoded_at;
             {
@@ -2130,23 +2223,30 @@ SDL_Texture* Engine::pump_video() {
                         pace_hold3_.fetch_add(1, std::memory_order_relaxed);
                     else
                         pace_hold4p_.fetch_add(1, std::memory_order_relaxed);
-                    if (frame_seq > last_present_seq_ + 1)
-                        pace_skip_.fetch_add(
-                            static_cast<uint32_t>(frame_seq -
-                                                  last_present_seq_ - 1),
-                            std::memory_order_relaxed);
+                    if (frame_seq > last_present_seq_ + 1) {
+                        uint32_t skipped = static_cast<uint32_t>(
+                            frame_seq - last_present_seq_ - 1);
+                        pace_skip_.fetch_add(skipped, std::memory_order_relaxed);
+                        pace_skip_total_.fetch_add(skipped,
+                                                   std::memory_order_relaxed);
+                    }
                 }
                 last_present_seq_ = frame_seq;
                 present_hold_refreshes_ = 1;
             } else {
                 pace_repeat_.fetch_add(1, std::memory_order_relaxed);
+                pace_repeat_total_.fetch_add(1, std::memory_order_relaxed);
                 ++present_hold_refreshes_;
             }
             Uint64 present_started = SDL_GetTicks64();
             dk_video_.render(frame);
-            if (new_present)
-                note_present(static_cast<uint32_t>(SDL_GetTicks64() -
-                                                   present_started));
+            uint32_t present_ms =
+                static_cast<uint32_t>(SDL_GetTicks64() - present_started);
+            uint32_t present_prev =
+                present_ms_max_.load(std::memory_order_relaxed);
+            if (present_ms > present_prev)
+                present_ms_max_.store(present_ms, std::memory_order_relaxed);
+            if (new_present) note_present(present_ms);
         }
         next_present_counter_ += interval;
         if (next_present_counter_ < now)

@@ -129,7 +129,19 @@ void AudioPlayer::thread_main() {
     // even when audout itself is ready. 0x20 stays above the main thread.
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x20);
     std::deque<AudioInbox::Packet> batch;
+    auto last_wake = std::chrono::steady_clock::now();
     while (!quit_.load()) {
+        auto woke = std::chrono::steady_clock::now();
+        if (woke > last_wake) {
+            uint32_t gap = static_cast<uint32_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(woke -
+                                                                      last_wake)
+                    .count());
+            uint32_t prev = decode_gap_ms_.load(std::memory_order_relaxed);
+            if (gap > prev)
+                decode_gap_ms_.store(gap, std::memory_order_relaxed);
+        }
+        last_wake = woke;
         {
             std::unique_lock<std::mutex> lock(inbox_mutex_);
             cv_.wait_for(lock, std::chrono::milliseconds(5),
@@ -372,6 +384,9 @@ void AudioPlayer::fill(int16_t* out, int need) {
                 primed_ = false;
                 prime_target_ = kResumeMs * kInt16PerMs;
                 underran = true;
+                underrun_queue_ms_.store(
+                    static_cast<uint32_t>(given / kInt16PerMs),
+                    std::memory_order_relaxed);
             }
         }
     }
@@ -392,7 +407,10 @@ AudioPlayer::Stats AudioPlayer::stats() const {
         std::lock_guard<std::mutex> lock(inbox_mutex_);
         s.overflow = inbox_.overflow();
         s.discarded = inbox_.discarded();
+        s.inbox = static_cast<uint32_t>(inbox_.size());
     }
+    s.underrun_queue_ms = underrun_queue_ms_.load(std::memory_order_relaxed);
+    s.decode_gap_ms = decode_gap_ms_.load(std::memory_order_relaxed);
     s.dropped_ms = dropped_samples_.load(std::memory_order_relaxed) / kInt16PerMs;
     s.frames = frames_.load(std::memory_order_relaxed);
     s.out_samples = out_samples_.load(std::memory_order_relaxed);

@@ -20,9 +20,16 @@ struct HttpResponse {
     long status = 0;
     std::string body;
     HttpTiming timing;
+    int curl_code = 0;
+    long os_errno = 0;
+    long ssl_verify_result = -1;
 
     bool ok() const { return status >= 200 && status < 300; }
 };
+
+// dns, connect, tls, timeout, transfer, or ok. Uses curl timings only when
+// the matching timer actually advanced.
+const char* http_failure_stage(int curl_code, const HttpTiming& timing);
 
 // Thin blocking wrapper over libcurl. One instance per thread.
 class Http {

@@ -69,6 +69,9 @@ public:
         uint32_t underruns = 0;    // ring ran dry -> emitted silence
         uint32_t dropped_ms = 0;   // audio shed to bound latency (ms)
         uint32_t queue_ms = 0;     // current ring depth (ms)
+        uint32_t inbox = 0;        // packets waiting in the inbox
+        uint32_t underrun_queue_ms = 0;  // ring depth at the latest underrun
+        uint32_t decode_gap_ms = 0;      // longest gap between decode wakes
         uint32_t frames = 0;       // decoded samples per channel (rate calc)
         uint32_t out_samples = 0;  // samples per channel queued to audout
         uint32_t ema_ms = 0;       // smoothed ring depth the servo steers on
@@ -131,6 +134,8 @@ private:
     std::atomic<uint32_t> failed_{0};
     std::atomic<uint32_t> lost_{0};
     std::atomic<uint32_t> plc_{0};
+    std::atomic<uint32_t> underrun_queue_ms_{0};
+    std::atomic<uint32_t> decode_gap_ms_{0};
     std::atomic<uint32_t> underruns_{0};
     std::atomic<uint32_t> dropped_samples_{0};
     std::atomic<uint32_t> frames_{0};
