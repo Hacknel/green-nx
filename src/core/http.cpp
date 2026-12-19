@@ -89,6 +89,16 @@ HttpResponse Http::request(const char* method, const std::string& url,
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    // Stay on HTTPS and bound the hop count. CURLOPT_UNRESTRICTED_AUTH stays
+    // off (the default): libcurl then does not forward credentials to a
+    // different host. Custom Authorization headers follow the same rule on
+    // libcurl 7.58 and later.
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     // The console's ssl service is initialised with three sessions for the
     // whole process (switch-curl calls sslInitialize(0x3)) and every TLS

@@ -1,5 +1,8 @@
 #include "engine.hpp"
 
+#include "../../core/sdp_redact.hpp"
+#include "../../core/stream_profile.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -63,23 +66,8 @@ struct TierProfile {
 };
 
 TierProfile tier_profile(QualityTier tier, int budget) {
-    TierProfile profile;
-    switch (tier) {
-        case QualityTier::P720: profile = {1280, 720, 10000, 60}; break;
-        case QualityTier::P1080: profile = {1920, 1080, 20000, 60}; break;
-        case QualityTier::P1080HQ: profile = {1920, 1080, 30000, 60}; break;
-        default: profile = {1920, 1080, 20000, 60}; break;
-    }
-    // Full leaves the tier untouched. The other budgets only change what the
-    // client asks the server for; the decoder and the H.264 path stay as they
-    // are, so an unrecognised budget falls back to Full.
-    if (budget == 1) {
-        profile.bitrate_kbps = profile.bitrate_kbps * 3 / 4;
-    } else if (budget == 2) {
-        profile.bitrate_kbps = profile.bitrate_kbps / 2;
-        profile.fps = 30;
-    }
-    return profile;
+    StreamProfile asked = stream_profile(tier, budget);
+    return {asked.width, asked.height, asked.bitrate_kbps, asked.fps};
 }
 
 // Extract "candidate:..." lines from a local SDP for the /ice POST.
@@ -219,8 +207,25 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
     jitter_.reset();
     next_present_counter_ = 0;  // first frame presents immediately, then paced
     state_ = EngineState::StartingSession;
-    video_.init(renderer_);
-    audio_.init();
+    if (!video_.init(renderer_)) {
+        video_.shutdown();
+        fail("Video decoder failed to start");
+        return;
+    }
+#ifdef __SWITCH__
+    if (!video_.hardware()) {
+        video_.shutdown();
+        fail("Hardware video decoding is unavailable. Start green-nx in title "
+             "mode: hold R while opening an installed game.");
+        return;
+    }
+#endif
+    if (!audio_.init()) {
+        video_.shutdown();
+        audio_.shutdown();
+        fail("Audio output failed to start");
+        return;
+    }
     audio_.set_gain(audio_gain_);
 #ifdef __SWITCH__
     shared_frame_ = av_frame_alloc();
@@ -1096,8 +1101,10 @@ bool Engine::run_peer(GssvSession& session) {
     {
         std::lock_guard<std::mutex> lock(log_mutex_);
         if (log_file_) {
+            const std::string offer_log = redact_sdp_secrets(munged);
+            const std::string answer_log = redact_sdp_secrets(answer);
             std::fprintf(log_file_, "----- OFFER -----\n%s\n----- ANSWER -----\n%s\n-----\n",
-                         munged.c_str(), answer.c_str());
+                         offer_log.c_str(), answer_log.c_str());
         }
     }
 
@@ -1507,8 +1514,24 @@ bool Engine::run_peer(GssvSession& session) {
                 prev_hud_time = now;
                 float loss_pct = static_cast<float>(fraction) * 100.0f / 255.0f;
                 auto audio_stats = audio_.stats();
-                dk_video_.set_net_stats(mbps, loss_pct, audio_stats.queue_ms,
-                                        audio_stats.underruns);
+                auto video_stats = jitter_.stats();
+                StreamProfile asked = stream_profile(tier_, stream_budget_);
+                DkVideoRenderer::HudStats hud;
+                hud.mbps = mbps;
+                hud.loss_pct = loss_pct;
+                hud.buffer_ms = audio_stats.queue_ms;
+                hud.underruns = audio_stats.underruns;
+                hud.target_fps = asked.fps;
+                hud.target_kbps = asked.bitrate_kbps;
+                hud.budget = stream_budget_;
+                hud.frames_dropped = video_stats.dropped;
+                hud.nacks = video_stats.nacks;
+                hud.pli = pli_sent_.load(std::memory_order_relaxed);
+                std::snprintf(hud.region, sizeof(hud.region), "%s",
+                              preferred_region_.empty()
+                                  ? "Automatic"
+                                  : preferred_region_.c_str());
+                dk_video_.set_hud_stats(hud);
 #endif
             }
         }
@@ -1689,6 +1712,9 @@ bool Engine::run_peer(GssvSession& session) {
                     if (!video_overflow_)
                         video_queue_.emplace_back(au, au + au_size);
                     video_cv_.notify_one();
+                },
+                [this](uint16_t pid, uint16_t blp) {
+                    if (peer_) peer_connection_send_nack(peer_, pid, blp);
                 },
                 &want_keyframe);
             if (video_overflow_) {

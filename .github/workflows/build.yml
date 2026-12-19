@@ -14,8 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install libcurl
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - name: Install libcurl and Opus
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libopus-dev
 
       - name: Build the PC harness
         run: make -f Makefile.pc CXX=g++

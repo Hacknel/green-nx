@@ -101,7 +101,13 @@ DeviceCode XboxAuth::request_device_code() {
     return code;
 }
 
-PollResult XboxAuth::poll_device_code(const DeviceCode& code) {
+int device_code_poll_interval(const std::string& error, int interval_secs) {
+    if (interval_secs < 1) interval_secs = 1;
+    if (error == "slow_down") return interval_secs + 5;
+    return interval_secs;
+}
+
+PollResult XboxAuth::poll_device_code(DeviceCode& code) {
     std::string body =
         std::string(
             "grant_type=urn:ietf:params:oauth:grant-type:device_code") +
@@ -111,8 +117,11 @@ PollResult XboxAuth::poll_device_code(const DeviceCode& code) {
     if (!response.ok()) {
         json error = parse_json(response, "device code poll");
         std::string kind = error.value("error", "");
-        if (kind == "authorization_pending" || kind == "slow_down")
+        if (kind == "authorization_pending" || kind == "slow_down") {
+            code.interval_secs =
+                device_code_poll_interval(kind, code.interval_secs);
             return PollResult::Pending;
+        }
         if (kind == "expired_token" || kind == "bad_verification_code")
             return PollResult::Expired;
         throw std::runtime_error("device code poll rejected: " +

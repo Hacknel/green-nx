@@ -12,6 +12,7 @@
 
 #include <opus/opus.h>
 
+#include "audio_inbox.hpp"
 #include "audio_jitter.hpp"
 
 namespace gnx::stream {
@@ -62,6 +63,8 @@ public:
         uint32_t played = 0;       // packets decoded + buffered
         uint32_t failed = 0;       // opus decode failures
         uint32_t lost = 0;         // sequence gaps the reorder buffer skipped
+        uint32_t overflow = 0;     // inbox hit its cap
+        uint32_t discarded = 0;    // packets dropped to keep the inbox bounded
         uint32_t underruns = 0;    // ring ran dry -> emitted silence
         uint32_t dropped_ms = 0;   // audio shed to bound latency (ms)
         uint32_t queue_ms = 0;     // current ring depth (ms)
@@ -118,13 +121,9 @@ private:
     std::thread out_thread_;
     std::atomic<bool> quit_{false};
     std::atomic<bool> resync_requested_{false};  // see resync()
-    std::mutex inbox_mutex_;
+    mutable std::mutex inbox_mutex_;
     std::condition_variable cv_;
-    struct InPacket {
-        uint16_t seq;
-        std::vector<uint8_t> data;
-    };
-    std::deque<InPacket> inbox_;
+    AudioInbox inbox_;
 
     std::atomic<uint32_t> received_{0};
     std::atomic<uint32_t> played_{0};

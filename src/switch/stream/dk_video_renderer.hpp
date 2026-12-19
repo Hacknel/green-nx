@@ -67,12 +67,23 @@ public:
 
     // Live network stats for the HUD, fed once per second from the streaming
     // worker thread (stored atomically; read on the render thread).
-    void set_net_stats(float mbps, float loss_pct, int buffer_ms,
-                       uint32_t underruns) {
-        net_mbps_.store(mbps, std::memory_order_relaxed);
-        net_loss_.store(loss_pct, std::memory_order_relaxed);
-        net_buffer_ms_.store(buffer_ms, std::memory_order_relaxed);
-        net_underruns_.store(underruns, std::memory_order_relaxed);
+    struct HudStats {
+        float mbps = 0;
+        float loss_pct = 0;
+        int buffer_ms = 0;
+        uint32_t underruns = 0;
+        int target_fps = 0;
+        int target_kbps = 0;
+        int budget = 0;  // 0 Full, 1 Balanced, 2 Battery
+        uint32_t frames_dropped = 0;
+        uint32_t nacks = 0;
+        uint32_t pli = 0;
+        char region[48] = "Automatic";
+    };
+
+    void set_hud_stats(const HudStats& stats) {
+        std::lock_guard<std::mutex> lock(hud_stats_mutex_);
+        hud_stats_ = stats;
         net_valid_.store(true, std::memory_order_relaxed);
     }
 
@@ -184,8 +195,8 @@ private:
 
     // Debug HUD text (stage 1): stats composited on the CPU into a pitch-linear
     // RGBA texture, sampled by hud_fsh_ in the overlay pass.
-    static constexpr uint32_t kHudTexW = 512;
-    static constexpr uint32_t kHudTexH = 160;
+    static constexpr uint32_t kHudTexW = 640;
+    static constexpr uint32_t kHudTexH = 320;
     TTF_Font* hud_font_ = nullptr;
     dk::UniqueMemBlock hud_memblock_;
     dk::Image hud_image_;
@@ -197,10 +208,8 @@ private:
     int fps_frames_ = 0;                 // distinct frames presented this window
     const uint8_t* fps_last_data_ = nullptr;  // last frame's surface, for dedup
     float fps_ = 0.0f;
-    std::atomic<float> net_mbps_{0.0f};   // set by Engine worker, read by update_hud
-    std::atomic<float> net_loss_{0.0f};
-    std::atomic<int> net_buffer_ms_{0};
-    std::atomic<uint32_t> net_underruns_{0};
+    std::mutex hud_stats_mutex_;
+    HudStats hud_stats_;
     std::atomic<bool> net_valid_{false};
 };
 

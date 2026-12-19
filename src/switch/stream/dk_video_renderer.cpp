@@ -51,9 +51,9 @@ constexpr Vertex kQuad[] = {
 // the 512x160 HUD texture on a 16:9 output so the stats text isn't stretched.
 constexpr Vertex kHudQuad[] = {
     {{-0.98f, +0.98f, 0.0f}, {0.0f, 0.0f}},
-    {{-0.98f, +0.66f, 0.0f}, {0.0f, 1.0f}},
-    {{-0.40f, +0.66f, 0.0f}, {1.0f, 1.0f}},
-    {{-0.40f, +0.98f, 0.0f}, {1.0f, 0.0f}},
+    {{-0.98f, +0.28f, 0.0f}, {0.0f, 1.0f}},
+    {{-0.28f, +0.28f, 0.0f}, {1.0f, 1.0f}},
+    {{-0.28f, +0.98f, 0.0f}, {1.0f, 0.0f}},
 };
 
 // std140 layout for: mat3 yuvmat; vec3 offset; vec4 uv_data;
@@ -545,15 +545,25 @@ void DkVideoRenderer::update_hud(AVFrame* frame) {
         fps_frames_ = 0;
         fps_tick_ = now;
     }
-    char buf[160];
+    char buf[384];
     if (net_valid_.load(std::memory_order_relaxed)) {
-        std::snprintf(buf, sizeof(buf),
-                      "%dx%d  H.264\n%.0f fps  %.1f Mbps\nloss %.1f%%  buf %dms  under %u",
-                      frame->width, frame->height, fps_,
-                      net_mbps_.load(std::memory_order_relaxed),
-                      net_loss_.load(std::memory_order_relaxed),
-                      net_buffer_ms_.load(std::memory_order_relaxed),
-                      net_underruns_.load(std::memory_order_relaxed));
+        HudStats stats;
+        {
+            std::lock_guard<std::mutex> lock(hud_stats_mutex_);
+            stats = hud_stats_;
+        }
+        const char* budget = stats.budget == 1   ? "Balanced"
+                             : stats.budget == 2 ? "Battery"
+                                                 : "Full";
+        // RTT is omitted: this stack has no validated round-trip measurement.
+        std::snprintf(
+            buf, sizeof(buf),
+            "%dx%d  H.264\n%.0f fps  target %d\n%.1f Mbps  cap %.1f\n%s  %s\n"
+            "loss %.1f%%  drop %u\nnack %u  pli %u\nbuf %dms  under %u",
+            frame->width, frame->height, fps_, stats.target_fps, stats.mbps,
+            stats.target_kbps / 1000.0f, budget, stats.region, stats.loss_pct,
+            stats.frames_dropped, stats.nacks, stats.pli, stats.buffer_ms,
+            stats.underruns);
     } else {
         std::snprintf(buf, sizeof(buf), "%dx%d  H.264\n%.0f fps", frame->width,
                       frame->height, fps_);

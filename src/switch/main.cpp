@@ -509,7 +509,19 @@ void save_regions(const std::vector<ServerRegion>& regions) {
 
 void append_library_log(const std::string& line) {
     if (line.empty()) return;
-    if (FILE* f = std::fopen(data_path("library-log.txt").c_str(), "a")) {
+    const std::string path = data_path("library-log.txt");
+    if (FILE* existing = std::fopen(path.c_str(), "r")) {
+        std::fseek(existing, 0, SEEK_END);
+        long size = std::ftell(existing);
+        std::fclose(existing);
+        // Keep one previous file. 256 KiB is enough for recent failures and
+        // stops an append-only log from growing without bound on the SD card.
+        if (size > 256 * 1024) {
+            std::remove(data_path("library-log-prev.txt").c_str());
+            std::rename(path.c_str(), data_path("library-log-prev.txt").c_str());
+        }
+    }
+    if (FILE* f = std::fopen(path.c_str(), "a")) {
         std::fprintf(f, "%s\n", line.c_str());
         std::fclose(f);
     }
@@ -2713,6 +2725,18 @@ int main(int argc, char** argv) {
 
     App app;
     if (!app.gfx.init()) return 1;
+#ifdef __SWITCH__
+    // Hardware decode needs the application-class memory pool. Library and
+    // overlay applets do not have it. Title takeover reports Application.
+    const AppletType applet = appletGetAppletType();
+    if (applet != AppletType_Application &&
+        applet != AppletType_SystemApplication) {
+        app.fatal =
+            "Hardware video decoding needs title mode. Start green-nx by "
+            "holding R while opening an installed game.";
+        app.scene = Scene::Fatal;
+    }
+#endif
     app.ui_sound.init();  // menu navigation ticks (best-effort; ignored on fail)
     SDL_Joystick* joystick = SDL_JoystickOpen(0);
     app.covers = std::make_unique<Covers>(app.gfx, data_path("covers"));
@@ -2785,7 +2809,9 @@ int main(int argc, char** argv) {
 
         switch (app.scene) {
             case Scene::Splash:
-                if (SDL_GetTicks() - app.scene_started > 1200) {
+                if (!app.fatal.empty()) {
+                    app.scene = Scene::Fatal;
+                } else if (SDL_GetTicks() - app.scene_started > 1200) {
                     if (app.auth->has_saved_login()) {
                         app.scene = Scene::LoadingLibrary;
                         start_library_load(app, false);

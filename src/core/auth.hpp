@@ -22,6 +22,11 @@ struct DeviceCode {
 
 enum class PollResult { Pending, Authorized, Expired };
 
+// RFC 8628: slow_down increases the polling interval by 5 seconds and that
+// longer interval stays in force for later polls. authorization_pending leaves
+// the interval unchanged. Returns the interval to use after this poll error.
+int device_code_poll_interval(const std::string& error, int interval_secs);
+
 struct ServerRegion {
     std::string name;      // label from the login response, or the host
     std::string base_uri;  // https://<region>.gssv-play-prod.xboxlive.com
@@ -81,7 +86,7 @@ public:
     void set_token_store(std::string path);
 
     DeviceCode request_device_code();
-    PollResult poll_device_code(const DeviceCode& code);
+    PollResult poll_device_code(DeviceCode& code);
 
     // When set, in-flight auth HTTP calls abort promptly once *flag becomes
     // true. Lets the sign-in worker unblock at shutdown (same contract as

@@ -69,6 +69,10 @@ with audio and full controller input.
    Tokens and each account's game list are cached in
    `sdmc:/switch/green-nx/users/<id>/`. Console-wide settings stay in
    `sdmc:/switch/green-nx/`.
+   The refresh token is stored in `tokens.json` as plain text. The SD card
+   is not a system secret store: anyone who can read the card can reuse that
+   login. Sign out deletes that account's token file. Access tokens are not
+   written to the card.
 
 ### Controls
 

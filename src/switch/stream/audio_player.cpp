@@ -118,7 +118,7 @@ void AudioPlayer::resync() {
 void AudioPlayer::submit(uint16_t seq, const uint8_t* data, size_t size) {
     {
         std::lock_guard<std::mutex> lock(inbox_mutex_);
-        inbox_.push_back({seq, std::vector<uint8_t>(data, data + size)});
+        inbox_.push(seq, data, size);
     }
     received_.fetch_add(1, std::memory_order_relaxed);
     cv_.notify_one();
@@ -128,13 +128,13 @@ void AudioPlayer::thread_main() {
     // Decode sits just under the output thread: a late decode drains the ring
     // even when audout itself is ready. 0x20 stays above the main thread.
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x20);
-    std::deque<InPacket> batch;
+    std::deque<AudioInbox::Packet> batch;
     while (!quit_.load()) {
         {
             std::unique_lock<std::mutex> lock(inbox_mutex_);
             cv_.wait_for(lock, std::chrono::milliseconds(5),
                          [this] { return quit_.load() || !inbox_.empty(); });
-            batch.swap(inbox_);
+            inbox_.swap_out(batch);
         }
         if (resync_requested_.exchange(false)) {
             // Mid-stream reconnect: every piece of per-stream state below is
@@ -386,6 +386,11 @@ AudioPlayer::Stats AudioPlayer::stats() const {
     s.failed = failed_.load(std::memory_order_relaxed);
     s.lost = lost_.load(std::memory_order_relaxed);
     s.underruns = underruns_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(inbox_mutex_);
+        s.overflow = inbox_.overflow();
+        s.discarded = inbox_.discarded();
+    }
     s.dropped_ms = dropped_samples_.load(std::memory_order_relaxed) / kInt16PerMs;
     s.frames = frames_.load(std::memory_order_relaxed);
     s.out_samples = out_samples_.load(std::memory_order_relaxed);

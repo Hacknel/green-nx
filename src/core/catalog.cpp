@@ -66,7 +66,9 @@ std::vector<Game> fetch_catalog(Http& http, const EndpointCredentials& cloud) {
                                  std::to_string(response.status) + ": " +
                                  response.body.substr(0, 300));
 
-    json parsed = json::parse(response.body);
+    json parsed = json::parse(response.body, nullptr, false);
+    if (parsed.is_discarded())
+        throw std::runtime_error("titles request returned invalid JSON");
     std::vector<Game> games;
     for (const json& entry : parsed.value("results", json::array())) {
         std::string title_id = entry.value("titleId", "");

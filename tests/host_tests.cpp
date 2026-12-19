@@ -1,16 +1,26 @@
 // Host tests for the green-nx core. No Switch, no network.
 // Build and run: make -f Makefile.pc test && ./build/pc/host-tests
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../src/core/auth.hpp"
 #include "../src/core/catalog.hpp"
+#include "../src/core/sdp_redact.hpp"
 #include "../src/core/session.hpp"
+#include "../src/core/stream_profile.hpp"
 #include "../src/core/xcloud_protocol.hpp"
+#include "../src/switch/cover_id.hpp"
+#include "../src/switch/stream/audio_inbox.hpp"
 #include "../src/switch/stream/audio_jitter.hpp"
+#include "../src/switch/stream/video_jitter.hpp"
+
+#include <opus/opus.h>
 
 namespace {
 
@@ -182,6 +192,271 @@ void test_preferred_region() {
     EXPECT(credentials.host == "https://other.example");
 }
 
+std::vector<uint8_t> rtp_packet(uint16_t seq, uint32_t ts, bool marker,
+                               const std::vector<uint8_t>& payload,
+                               bool padding = false) {
+    std::vector<uint8_t> pkt(12 + payload.size() + (padding ? 1 : 0), 0);
+    pkt[0] = 0x80;
+    if (padding) pkt[0] |= 0x20;
+    pkt[1] = static_cast<uint8_t>((marker ? 0x80 : 0) | 102);
+    pkt[2] = static_cast<uint8_t>(seq >> 8);
+    pkt[3] = static_cast<uint8_t>(seq);
+    pkt[4] = static_cast<uint8_t>(ts >> 24);
+    pkt[5] = static_cast<uint8_t>(ts >> 16);
+    pkt[6] = static_cast<uint8_t>(ts >> 8);
+    pkt[7] = static_cast<uint8_t>(ts);
+    std::copy(payload.begin(), payload.end(), pkt.begin() + 12);
+    if (padding) pkt.back() = 1;
+    return pkt;
+}
+
+const std::vector<uint8_t> kIdr = {0x65, 0x01, 0x02};
+const std::vector<uint8_t> kP = {0x41, 0x03, 0x04};
+
+struct JitterSink {
+    std::vector<std::vector<uint8_t>> frames;
+    std::vector<std::pair<uint16_t, uint16_t>> nacks;
+    bool keyframe = false;
+    gnx::stream::VideoJitterBuffer::Emit emit() {
+        return [this](const uint8_t* data, size_t size) {
+            frames.emplace_back(data, data + size);
+        };
+    }
+    gnx::stream::VideoJitterBuffer::NackFn nack() {
+        return [this](uint16_t pid, uint16_t blp) { nacks.push_back({pid, blp}); };
+    }
+};
+
+void feed(gnx::stream::VideoJitterBuffer& jitter, JitterSink& sink,
+          const std::vector<uint8_t>& pkt, uint64_t now) {
+    jitter.receive(pkt.data(), pkt.size(), now, sink.emit(), sink.nack(),
+                   &sink.keyframe);
+}
+
+void test_video_complete_frame() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(10, 1000, true, kIdr), 0);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(!jitter.waiting_keyframe());
+    EXPECT(sink.nacks.empty());
+}
+
+void test_video_retransmit() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    EXPECT(sink.frames.size() == 1);
+    // Two-packet P frame: seq 2 then missing 3, marker on 4.
+    feed(jitter, sink, rtp_packet(2, 2, false, kP), 10);
+    feed(jitter, sink, rtp_packet(4, 2, true, kP), 20);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(!sink.nacks.empty());
+    feed(jitter, sink, rtp_packet(3, 2, false, kP), 30);
+    EXPECT(sink.frames.size() == 2);
+}
+
+void test_video_nack_retry() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(3, 2, true, kP), 10);
+    const size_t first = sink.nacks.size();
+    EXPECT(first >= 1);
+    jitter.expire(20, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.nacks.size() == first);  // retry interval not elapsed
+    jitter.expire(60, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.nacks.size() > first);
+    const size_t after_retry = sink.nacks.size();
+    jitter.expire(200, sink.emit(), sink.nack(), &sink.keyframe);
+    jitter.expire(400, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.nacks.size() <= after_retry + 2);
+}
+
+void test_video_unrecoverable() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, kP), 10);
+    jitter.expire(220, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(jitter.waiting_keyframe());
+    EXPECT(sink.keyframe);
+    feed(jitter, sink, rtp_packet(3, 3, true, kP), 230);
+    EXPECT(sink.frames.size() == 1);  // P frame after loss is not decoded
+}
+
+void test_video_front_gap() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    // Next frame starts at seq 3; seq 2 never arrives. Internally the frame
+    // looks complete, but the missing head must not be emitted after hold.
+    feed(jitter, sink, rtp_packet(3, 2, true, kP), 10);
+    jitter.expire(220, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(jitter.waiting_keyframe());
+}
+
+void test_video_hold_expiry() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, kP), 5);
+    jitter.expire(100, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(sink.frames.size() == 1);
+    EXPECT(!jitter.waiting_keyframe());
+    jitter.expire(210, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(jitter.waiting_keyframe());
+    EXPECT(sink.frames.size() == 1);
+}
+
+void test_video_padding() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 1, false, {}, true), 5);
+    feed(jitter, sink, rtp_packet(3, 2, true, kP), 10);
+    EXPECT(sink.frames.size() == 2);
+    EXPECT(!jitter.waiting_keyframe());
+}
+
+void test_video_idr_recovery() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(2, 2, false, kP), 5);
+    jitter.expire(220, sink.emit(), sink.nack(), &sink.keyframe);
+    EXPECT(jitter.waiting_keyframe());
+    feed(jitter, sink, rtp_packet(4, 3, true, kIdr), 230);
+    EXPECT(!jitter.waiting_keyframe());
+    EXPECT(sink.frames.size() == 2);
+}
+
+void test_video_overflow() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(1, 1, true, kIdr), 0);
+    for (uint16_t i = 0; i < 40; ++i)
+        feed(jitter, sink, rtp_packet(static_cast<uint16_t>(10 + i), 100 + i,
+                                     false, kP),
+             10);
+    EXPECT(jitter.stats().overflow > 0);
+    EXPECT(sink.keyframe);
+}
+
+void test_video_seq_wrap() {
+    gnx::stream::VideoJitterBuffer jitter;
+    JitterSink sink;
+    feed(jitter, sink, rtp_packet(65534, 1, true, kIdr), 0);
+    feed(jitter, sink, rtp_packet(0, 2, true, kP), 10);
+    EXPECT(!sink.nacks.empty());
+    feed(jitter, sink, rtp_packet(65535, 2, false, kP), 20);
+    // Frame at ts 2 started at 65535 after wrap; seq 0 is the marker. After
+    // the missing 65535 arrives the frame can complete if it is contiguous.
+    EXPECT(sink.frames.size() >= 1);
+}
+
+void test_audio_reorder_and_gaps() {
+    gnx::stream::AudioJitterBuffer buffer;
+    const uint8_t packet[] = {9, 9};
+    std::vector<uint8_t> out;
+    uint32_t skipped = 0;
+    buffer.push(1, packet, sizeof(packet));
+    buffer.push(3, packet, sizeof(packet));
+    buffer.push(2, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped) && skipped == 0);
+    EXPECT(buffer.pop(out, &skipped) && skipped == 0);
+    EXPECT(buffer.pop(out, &skipped) && skipped == 0);
+
+    buffer.push(4, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped) && skipped == 0);
+    buffer.push(6, packet, sizeof(packet));
+    for (uint16_t seq = 7; seq <= 12; ++seq)
+        buffer.push(seq, packet, sizeof(packet));
+    EXPECT(!buffer.pop(out, &skipped));  // seq 5 missing, only 7 later packets
+    buffer.push(13, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped));
+    EXPECT(skipped == 1);  // seq 5 given up once 8 later packets are held
+}
+
+void test_audio_gap_over_eight() {
+    gnx::stream::AudioJitterBuffer buffer;
+    const uint8_t packet[] = {1};
+    std::vector<uint8_t> out;
+    uint32_t skipped = 0;
+    buffer.push(1, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped));
+    for (uint16_t seq = 12; seq <= 19; ++seq)
+        buffer.push(seq, packet, sizeof(packet));
+    EXPECT(buffer.pop(out, &skipped));
+    EXPECT(skipped == 10);  // 2..11 missing
+}
+
+void test_audio_plc() {
+    int err = 0;
+    OpusDecoder* dec = opus_decoder_create(48000, 2, &err);
+    EXPECT(dec != nullptr && err == OPUS_OK);
+    if (!dec) return;
+    int16_t pcm[960 * 2];
+    int concealed = opus_decode(dec, nullptr, 0, pcm, 960, 0);
+    EXPECT(concealed == 960);
+    opus_decoder_destroy(dec);
+}
+
+void test_audio_inbox() {
+    gnx::stream::AudioInbox inbox;
+    const uint8_t packet[] = {1, 2, 3};
+    for (int i = 0; i < 50; ++i)
+        EXPECT(!inbox.push(static_cast<uint16_t>(i), packet, sizeof(packet)));
+    EXPECT(inbox.size() == 50);
+    EXPECT(inbox.push(50, packet, sizeof(packet)));
+    EXPECT(inbox.overflow() == 1);
+    EXPECT(inbox.discarded() == 1);
+    EXPECT(inbox.size() == 50);
+    std::deque<gnx::stream::AudioInbox::Packet> batch;
+    inbox.swap_out(batch);
+    EXPECT(batch.size() == 50);
+    EXPECT(batch.front().seq == 1);  // oldest seq 0 was dropped
+    EXPECT(inbox.push(51, packet, sizeof(packet)) == false);
+    EXPECT(inbox.size() == 1);
+}
+
+void test_oauth_interval() {
+    EXPECT(gnx::device_code_poll_interval("authorization_pending", 5) == 5);
+    EXPECT(gnx::device_code_poll_interval("slow_down", 5) == 10);
+    EXPECT(gnx::device_code_poll_interval("slow_down", 10) == 15);
+    EXPECT(gnx::device_code_poll_interval("slow_down", 0) == 6);
+}
+
+void test_profiles() {
+    auto full = gnx::stream_profile(gnx::QualityTier::P1080HQ, 0);
+    EXPECT(full.bitrate_kbps == 30000 && full.fps == 60 && full.width == 1920);
+    auto balanced = gnx::stream_profile(gnx::QualityTier::P1080HQ, 1);
+    EXPECT(balanced.bitrate_kbps == 22500 && balanced.fps == 60);
+    auto battery = gnx::stream_profile(gnx::QualityTier::P1080HQ, 2);
+    EXPECT(battery.bitrate_kbps == 15000 && battery.fps == 30);
+    auto p720 = gnx::stream_profile(gnx::QualityTier::P720, 2);
+    EXPECT(p720.bitrate_kbps == 5000 && p720.fps == 30 && p720.width == 1280);
+}
+
+void test_sdp_redact() {
+    const std::string sdp =
+        "a=ice-ufrag:abcd\r\na=ice-pwd:supersecret\r\na=ice-pwd:other\n";
+    const std::string red = gnx::redact_sdp_secrets(sdp);
+    EXPECT(red.find("supersecret") == std::string::npos);
+    EXPECT(red.find("other") == std::string::npos);
+    EXPECT(red.find("a=ice-ufrag:abcd") != std::string::npos);
+    EXPECT(red.find("[redacted]") != std::string::npos);
+}
+
+void test_cover_ids() {
+    EXPECT(gnx::cover_title_id_ok("FORZAHORIZON5"));
+    EXPECT(!gnx::cover_title_id_ok("../etc"));
+    EXPECT(!gnx::cover_title_id_ok("a/b"));
+    EXPECT(!gnx::cover_title_id_ok(""));
+}
+
 void test_teredo() {
     std::string ipv4;
     int port = 0;
@@ -216,6 +491,24 @@ int main() {
     test_audio_jitter();
     test_preferred_region();
     test_teredo();
+    test_video_complete_frame();
+    test_video_retransmit();
+    test_video_nack_retry();
+    test_video_unrecoverable();
+    test_video_front_gap();
+    test_video_hold_expiry();
+    test_video_padding();
+    test_video_idr_recovery();
+    test_video_overflow();
+    test_video_seq_wrap();
+    test_audio_reorder_and_gaps();
+    test_audio_gap_over_eight();
+    test_audio_plc();
+    test_audio_inbox();
+    test_oauth_interval();
+    test_profiles();
+    test_sdp_redact();
+    test_cover_ids();
     if (g_fails) {
         std::fprintf(stderr, "%d check(s) failed\n", g_fails);
         return 1;

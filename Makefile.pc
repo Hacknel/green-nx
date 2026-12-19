@@ -12,9 +12,9 @@ $(OUT)/greennx: $(SRC) src/core/*.hpp vendor/json.hpp
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) $(SRC) -lcurl -o $@
 
-$(OUT)/host-tests: tests/host_tests.cpp $(CORE) src/core/*.hpp vendor/json.hpp src/switch/stream/audio_jitter.cpp src/switch/stream/audio_jitter.hpp
+$(OUT)/host-tests: tests/host_tests.cpp $(CORE) src/core/*.hpp vendor/json.hpp src/switch/stream/audio_jitter.cpp src/switch/stream/audio_jitter.hpp src/switch/stream/video_jitter.cpp src/switch/stream/video_jitter.hpp src/switch/stream/audio_inbox.hpp
 	@mkdir -p $(OUT)
-	$(CXX) $(CXXFLAGS) tests/host_tests.cpp $(CORE) src/switch/stream/audio_jitter.cpp -lcurl -o $@
+	$(CXX) $(CXXFLAGS) tests/host_tests.cpp $(CORE) src/switch/stream/audio_jitter.cpp src/switch/stream/video_jitter.cpp -lcurl -lopus -o $@
 
 test: $(OUT)/host-tests
 	$(OUT)/host-tests
