@@ -6,9 +6,20 @@
 
 namespace gnx {
 
+// libcurl timings in milliseconds. A field stays -1 when curl did not
+// report that measurement for this transfer.
+struct HttpTiming {
+    long dns_ms = -1;
+    long connect_ms = -1;
+    long tls_ms = -1;
+    long ttfb_ms = -1;
+    long total_ms = -1;
+};
+
 struct HttpResponse {
     long status = 0;
     std::string body;
+    HttpTiming timing;
 
     bool ok() const { return status >= 200 && status < 300; }
 };
@@ -49,6 +60,13 @@ public:
     // When set, in-flight transfers abort promptly once *flag becomes true.
     // Lets a worker thread unblock its HTTP call at shutdown.
     void set_abort_flag(std::atomic<bool>* flag) { abort_flag_ = flag; }
+
+    // Optional process-wide observer. Called after every transfer, including
+    // failures. The callback must not throw.
+    using Observer = void (*)(const char* method, const std::string& url,
+                              const HttpResponse* response, long duration_ms,
+                              const char* transport_error);
+    static void set_observer(Observer observer);
 
 private:
     HttpResponse request(const char* method, const std::string& url,

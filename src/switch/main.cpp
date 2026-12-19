@@ -28,6 +28,8 @@
 #include "../../vendor/json.hpp"
 #include "../core/auth.hpp"
 #include "../core/catalog.hpp"
+#include "../core/debug_report.hpp"
+#include "../core/http.hpp"
 #include "covers.hpp"
 #include "gfx.hpp"
 #include "names.hpp"
@@ -35,6 +37,13 @@
 
 #ifdef GNX_NATIVE_STREAM
 #include "stream/engine.hpp"
+#endif
+
+#ifndef GNX_VERSION
+#define GNX_VERSION "1.0.31pre2"
+#endif
+#ifndef GNX_BUILD
+#define GNX_BUILD "unknown"
 #endif
 
 using nlohmann::json;
@@ -417,6 +426,7 @@ struct App {
 #ifdef GNX_NATIVE_STREAM
     std::unique_ptr<stream::Engine> engine;
     Uint32 stream_hint_until = 0;
+    Uint64 stream_started = 0;
     bool hud_combo_latch = false;  // ZL+ZR+- held: toggle HUD once per press
     bool revive_combo_latch = false;  // ZL+ZR+up held: one recovery per press
     bool deko_active = false;  // deko3d owns the display (SDL suspended)
@@ -709,11 +719,14 @@ void push_history(App& app, const std::string& id) {
 void start_signin(App& app, bool code_expired = false) {
     app.signin_code_expired = code_expired;
     app.signin_state = 0;
+    debug_report_event("auth", "sign-in start");
     app.worker = std::thread([&app] {
         try {
             app.device_code = app.auth->request_device_code();
         } catch (const std::exception& error) {
-            app.signin_error = error.what();
+            app.signin_error = sanitize_diagnostic(error.what());
+            debug_report_event("auth", std::string("sign-in failed: ") +
+                                           app.signin_error);
             app.signin_state = 3;
             return;
         }
@@ -733,7 +746,9 @@ void start_signin(App& app, bool code_expired = false) {
                     case PollResult::Pending:    break;
                 }
             } catch (const std::exception& error) {
-                app.signin_error = error.what();
+                app.signin_error = sanitize_diagnostic(error.what());
+                debug_report_event("auth", std::string("sign-in poll failed: ") +
+                                               app.signin_error);
                 app.signin_state = 3;
                 return;
             }
@@ -1077,6 +1092,8 @@ void draw_header(App& app) {
                           gfx::kText);
     app.gfx.text("green-nx", logo.x + 64, logo.y + 4, gfx::FontSize::Note,
                  gfx::kText);
+    app.gfx.text("Hacknel Fork", logo.x + 64, logo.y + 26, gfx::FontSize::Small,
+                 gfx::kTextDim);
 }
 
 // Fallback cover: per-title dark hue + big translucent initials, so a grid
@@ -1128,9 +1145,15 @@ void draw_splash(App& app) {
     if (elapsed > 300) {
         app.gfx.text("green-nx", x0 + 156, 408, gfx::FontSize::Huge,
                      gfx::kText);
+        app.gfx.text_centered("Hacknel Fork  ·  v" GNX_VERSION "  ·  " GNX_BUILD,
+                              gfx::kWidth / 2, 500, gfx::FontSize::Small,
+                              gfx::kTextDim);
         app.gfx.text_centered("Xbox Cloud Gaming for Nintendo Switch",
                               gfx::kWidth / 2, 548, gfx::FontSize::Note,
                               gfx::kTextDim);
+        app.gfx.text_centered("Maintained by @Hacknel  ·  Original project by @rmrf404",
+                              gfx::kWidth / 2, 590, gfx::FontSize::Small,
+                              gfx::kFaint);
     }
     // The bar IS the boot indicator: no spinner (card 1b).
     SDL_Rect track = {gfx::kWidth / 2 - 180, 648, 360, 6};
@@ -1308,6 +1331,12 @@ void launch_stream(App& app, bool home) {
     app.engine->set_stream_budget(app.settings.stream_budget);
     app.engine->set_preferred_region(app.settings.stream_region);
     app.engine->set_debug_hud(app.settings.debug_hud != 0);
+    int account_index = 0;
+    for (int i = 0; i < static_cast<int>(g_accounts.size()); ++i)
+        if (g_accounts[i].id == g_active_account) account_index = i;
+    app.engine->set_account_index(account_index);
+    app.engine->set_region_bypass(app.settings.region != 0);
+    app.stream_started = SDL_GetTicks64();
     if (app.launching_home)
         app.engine->start_home(selected_console(app).server_id, tier, locale);
     else
@@ -2056,10 +2085,16 @@ void draw_settings(App& app) {
     app.gfx.text(line2, note.x + 64, note.y + 60, gfx::FontSize::Note,
                  gfx::kTextDim);
 
-    if (!app.last_exit_step.empty())
+    app.gfx.text("Debug report: sdmc:/switch/green-nx/debug-report.txt",
+                 kMargin, kFooterY - 58, gfx::FontSize::Small, gfx::kFaint);
+    app.gfx.text("Fork maintained by @Hacknel · Original project by @rmrf404 · v" GNX_VERSION " · " GNX_BUILD,
+                 kMargin, kFooterY - 36, gfx::FontSize::Small, gfx::kFaint);
+    if (debug_report_write_failed())
+        app.gfx.text("Debug report could not be written to the SD card",
+                     kMargin, kFooterY - 80, gfx::FontSize::Small, gfx::kWarn);
+    else if (!app.last_exit_step.empty())
         app.gfx.text("debug · last exit reached: " + app.last_exit_step,
-                     kMargin, kFooterY - 36, gfx::FontSize::Small,
-                     gfx::kFaint);
+                     kMargin, kFooterY - 80, gfx::FontSize::Small, gfx::kFaint);
     if (app.settings_cursor == signout_row)
         draw_hints(app, {{"A", app.signout_armed ? "Confirm sign out"
                                                  : "Sign out", true},
@@ -2288,8 +2323,9 @@ int draw_error_card(App& app, const SDL_Rect& card, const char* title,
     if (show_log_path) {
         SDL_Rect log = {card.x + 48, y, card.w - 96, 56};
         app.gfx.fill(log, gfx::kSurface);
-        app.gfx.text("log: /switch/green-nx/stream-log.txt", log.x + 24,
-                     log.y + 12, gfx::FontSize::Small, gfx::kTextDim);
+        app.gfx.text("Debug report: sdmc:/switch/green-nx/debug-report.txt",
+                     log.x + 24, log.y + 12, gfx::FontSize::Small,
+                     gfx::kTextDim);
         y += 76;
     }
     return y;
@@ -2383,8 +2419,14 @@ void draw_stream(App& app, SDL_Joystick* joystick) {
                                      : app.launch_game.name;
     app.gfx.text_centered(label, gfx::kWidth / 2, 584, gfx::FontSize::Title,
                           gfx::kText);
-    app.gfx.text_centered(app.engine->status(), gfx::kWidth / 2, 664,
-                          gfx::FontSize::Note, gfx::kTextDim);
+    std::string status = app.engine->status();
+    if (app.stream_started) {
+        unsigned elapsed = static_cast<unsigned>(
+            (SDL_GetTicks64() - app.stream_started) / 1000);
+        status += " · " + std::to_string(elapsed) + "s";
+    }
+    app.gfx.text_centered(status, gfx::kWidth / 2, 664, gfx::FontSize::Note,
+                          gfx::kTextDim);
 
     int phase = stream_phase(app.engine->status());
     SDL_Rect track = {gfx::kWidth / 2 - 280, 736, 560, 6};
@@ -2722,6 +2764,25 @@ int main(int argc, char** argv) {
     romfsInit();  // shaders
 #endif
     mkdir(kDataDir, 0755);
+    debug_report_begin(std::string(kDataDir) + "/debug-report.txt",
+                       std::string(kDataDir) + "/debug-report-prev.txt");
+    Http::set_observer(&debug_report_http);
+    debug_report_event("app", std::string("green-nx start version=v") +
+                                  GNX_VERSION + " build=" + GNX_BUILD +
+                                  " fork=Hacknel upstream=rmrf404");
+#ifdef __SWITCH__
+    debug_report_event(
+        "app",
+        std::string("applet=") + std::to_string(static_cast<int>(appletGetAppletType())) +
+            (appletGetOperationMode() == AppletOperationMode_Console
+                 ? " mode=docked"
+                 : " mode=handheld"));
+    if (R_SUCCEEDED(psmInitialize())) {
+        u32 battery = 0;
+        if (R_SUCCEEDED(psmGetBatteryChargePercentage(&battery)))
+            debug_report_event("app", "battery_pct=" + std::to_string(battery));
+    }
+#endif
 
     App app;
     if (!app.gfx.init()) return 1;
@@ -2731,6 +2792,7 @@ int main(int argc, char** argv) {
     const AppletType applet = appletGetAppletType();
     if (applet != AppletType_Application &&
         applet != AppletType_SystemApplication) {
+        debug_report_event("app", "title mode required, hardware decode unavailable");
         app.fatal =
             "Hardware video decoding needs title mode. Start green-nx by "
             "holding R while opening an installed game.";
@@ -3481,6 +3543,8 @@ int main(int argc, char** argv) {
     app.auth.reset();
     Http::global_cleanup();
     breadcrumb("network released");
+    debug_report_event("app", "clean shutdown");
+    debug_report_close();
     app.gfx.shutdown();
     breadcrumb("gfx shut down");
 #ifdef __SWITCH__

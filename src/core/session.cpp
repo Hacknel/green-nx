@@ -8,6 +8,8 @@
 #include <thread>
 #include <vector>
 
+#include "debug_report.hpp"
+
 #include "../../vendor/json.hpp"
 
 using nlohmann::json;
@@ -54,14 +56,21 @@ std::string device_info_header(QualityTier tier) {
 }
 
 json parse_or_throw(const HttpResponse& response, const char* label) {
-    if (!response.ok())
+    if (!response.ok()) {
+        std::string summary = summarize_service_body(response.body);
+        debug_report_event("session",
+                           std::string(label) + " rejected http=" +
+                               std::to_string(response.status) + " " + summary);
         throw std::runtime_error(std::string(label) + " failed with HTTP " +
                                  std::to_string(response.status) + ": " +
-                                 response.body.substr(0, 400));
+                                 summary);
+    }
     if (response.body.empty()) return json{{"status", response.status}};
     json parsed = json::parse(response.body, nullptr, false);
-    if (parsed.is_discarded())
+    if (parsed.is_discarded()) {
+        debug_report_event("session", std::string(label) + ": invalid JSON");
         throw std::runtime_error(std::string(label) + ": invalid JSON");
+    }
     return parsed;
 }
 
@@ -142,6 +151,12 @@ std::vector<std::string> GssvSession::headers() const {
 }
 
 void GssvSession::start_cloud(const std::string& title_id) {
+    debug_report_event("session",
+                       std::string("cloud session request start title=") +
+                           title_id + " offer=" + os_name(tier_) +
+                           " endpoint=" +
+                           diagnostic_endpoint(credentials_.host +
+                                               "/v5/sessions/cloud/play"));
     json body = {
         {"clientSessionId", ""},
         {"titleId", title_id},
@@ -163,8 +178,13 @@ void GssvSession::start_cloud(const std::string& title_id) {
         http_.post(credentials_.host + "/v5/sessions/cloud/play", body.dump(),
                    headers()),
         "session start");
+    if (!response.contains("sessionPath") || !response["sessionPath"].is_string()) {
+        debug_report_event("session", "cloud session parse failed: sessionPath missing");
+        throw std::runtime_error("session start: sessionPath missing");
+    }
     session_path_ = response.at("sessionPath");
     state_ = SessionState::New;
+    debug_report_event("session", "cloud session request finished parse=ok sessionPath=present");
 }
 
 // Same request shape as start_cloud, but on the home platform: the target is
@@ -173,6 +193,11 @@ void GssvSession::start_cloud(const std::string& title_id) {
 // useIceConnection stays false; true makes the console agent reject the
 // start with AgentCommandError.
 void GssvSession::start_home(const std::string& server_id) {
+    debug_report_event("session",
+                       std::string("home session request start offer=") +
+                           os_name(tier_) + " endpoint=" +
+                           diagnostic_endpoint(credentials_.host +
+                                               "/v5/sessions/home/play"));
     json body = {
         {"clientSessionId", ""},
         {"titleId", ""},
@@ -194,14 +219,20 @@ void GssvSession::start_home(const std::string& server_id) {
         http_.post(credentials_.host + "/v5/sessions/home/play", body.dump(),
                    headers()),
         "home session start");
+    if (!response.contains("sessionPath") || !response["sessionPath"].is_string()) {
+        debug_report_event("session", "home session parse failed: sessionPath missing");
+        throw std::runtime_error("home session start: sessionPath missing");
+    }
     session_path_ = response.at("sessionPath");
     state_ = SessionState::New;
+    debug_report_event("session", "home session request finished parse=ok sessionPath=present");
 }
 
 SessionState GssvSession::refresh_state() {
     json response = parse_or_throw(http_.get(url("/state"), headers()),
                                    "session state");
     std::string state = response.value("state", "");
+    SessionState previous = state_;
     if (state == "Provisioning") state_ = SessionState::Provisioning;
     else if (state == "WaitingForResources")
         state_ = SessionState::WaitingForResources;
@@ -209,15 +240,22 @@ SessionState GssvSession::refresh_state() {
     else if (state == "Provisioned") state_ = SessionState::Provisioned;
     else if (state == "Failed" || state == "Error") {
         state_ = SessionState::Failed;
-        error_details_ = response.value("errorDetails", json::object()).dump();
+        error_details_ = summarize_service_body(response.dump());
+    }
+    if (state_ != previous || state_ == SessionState::Failed) {
+        debug_report_event("session",
+                           "state=" + (state.empty() ? std::string("missing") : state) +
+                               " " + summarize_service_body(response.dump()));
     }
     return state_;
 }
 
 void GssvSession::connect(const std::string& passport_token) {
+    debug_report_event("session", "passport connect start");
     json body = {{"userToken", passport_token}};
     parse_or_throw(http_.post(url("/connect"), body.dump(), headers()),
                    "session connect");
+    debug_report_event("session", "passport connect finished");
 }
 
 std::string GssvSession::exchange_sdp(const std::string& offer_sdp) {

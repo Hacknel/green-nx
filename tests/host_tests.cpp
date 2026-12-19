@@ -5,12 +5,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "../src/core/auth.hpp"
 #include "../src/core/catalog.hpp"
+#include "../src/core/debug_report.hpp"
 #include "../src/core/sdp_redact.hpp"
 #include "../src/core/session.hpp"
 #include "../src/core/stream_profile.hpp"
@@ -440,6 +442,92 @@ void test_profiles() {
     EXPECT(p720.bitrate_kbps == 5000 && p720.fps == 30 && p720.width == 1280);
 }
 
+void test_debug_sanitize() {
+    const std::string raw =
+        "Authorization: Bearer abc.def.ghi refresh_token=SECRET "
+        "gsToken=GSTOKEN device_code=DEV user_code=ABCD-EFGH "
+        "a=ice-pwd:hunter2 Cookie: session=xyz "
+        "peer 203.0.113.9 and 2001:db8:85a3::8a2e:370:7334 "
+        "mac aa:bb:cc:dd:ee:ff";
+    const std::string clean = gnx::sanitize_diagnostic(raw);
+    EXPECT(clean.find("abc.def.ghi") == std::string::npos);
+    EXPECT(clean.find("SECRET") == std::string::npos);
+    EXPECT(clean.find("GSTOKEN") == std::string::npos);
+    EXPECT(clean.find("DEV") == std::string::npos);
+    EXPECT(clean.find("ABCD-EFGH") == std::string::npos);
+    EXPECT(clean.find("hunter2") == std::string::npos);
+    EXPECT(clean.find("session=xyz") == std::string::npos);
+    EXPECT(clean.find("203.0.113.9") == std::string::npos);
+    EXPECT(clean.find("2001:db8") == std::string::npos);
+    EXPECT(clean.find("aa:bb:cc:dd:ee:ff") == std::string::npos);
+
+    EXPECT(gnx::diagnostic_endpoint(
+               "https://uks.gssv-play-prod.xboxlive.com/v5/sessions/cloud/"
+               "SECRETSESSION/state?sig=1") ==
+           "uks.gssv-play-prod.xboxlive.com /v5/sessions/cloud/{session}/state");
+    EXPECT(gnx::diagnostic_endpoint(
+               "https://uks.gssv-play-prod.xboxlive.com/v5/sessions/cloud/play")
+               .find("/play") != std::string::npos);
+
+    const std::string summary = gnx::summarize_service_body(
+        R"({"state":"WaitingForResources","sessionPath":"private",)"
+        R"("errorDetails":{"code":"AgentCommandError","message":"busy"},)"
+        R"("gsToken":"nope"})");
+    EXPECT(summary.find("WaitingForResources") != std::string::npos);
+    EXPECT(summary.find("AgentCommandError") != std::string::npos);
+    EXPECT(summary.find("private") == std::string::npos);
+    EXPECT(summary.find("nope") == std::string::npos);
+    EXPECT(summary.find("sessionPath=present") != std::string::npos);
+
+    EXPECT(gnx::ice_candidate_kind(
+               "candidate:1 1 UDP 1 203.0.113.9 9002 typ host") == "host");
+}
+
+void test_debug_report_file() {
+    const char* path = "/tmp/green-nx-debug-report-test.txt";
+    const char* prev = "/tmp/green-nx-debug-report-prev-test.txt";
+    std::remove(path);
+    std::remove(prev);
+    gnx::debug_report_begin(path, prev);
+    EXPECT(gnx::debug_report_active());
+    gnx::debug_report_event("session", "request start Bearer leaked-token");
+    gnx::HttpResponse response;
+    response.status = 503;
+    response.body = R"({"errorDetails":{"code":"Busy"},"gsToken":"secret"})";
+    gnx::debug_report_http("POST",
+                           "https://example.gssv-play-prod.xboxlive.com/"
+                           "v5/sessions/cloud/play",
+                           &response, 42, nullptr);
+    std::string big(300, 'x');
+    for (int i = 0; i < 1200; ++i) gnx::debug_report_sample(big);
+    gnx::debug_report_event("session", "still recorded after cap");
+    gnx::debug_report_close();
+
+    std::ifstream in(path);
+    std::string body((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    EXPECT(body.find("request start") != std::string::npos);
+    EXPECT(body.find("leaked-token") == std::string::npos);
+    EXPECT(body.find("http=503") != std::string::npos);
+    EXPECT(body.find("Busy") != std::string::npos);
+    EXPECT(body.find("secret") == std::string::npos);
+    EXPECT(body.size() <= gnx::kDebugReportLimit);
+    EXPECT(body.find("truncated") != std::string::npos);
+
+    gnx::debug_report_begin(path, prev);
+    gnx::debug_report_event("app", "second run");
+    gnx::debug_report_close();
+    std::ifstream previous(prev);
+    std::string old((std::istreambuf_iterator<char>(previous)),
+                    std::istreambuf_iterator<char>());
+    EXPECT(old.find("request start") != std::string::npos);
+
+    gnx::debug_report_begin("/no/such/green-nx/debug-report.txt", "");
+    EXPECT(gnx::debug_report_write_failed());
+    gnx::debug_report_event("app", "must not throw");
+    gnx::debug_report_close();
+}
+
 void test_sdp_redact() {
     const std::string sdp =
         "a=ice-ufrag:abcd\r\na=ice-pwd:supersecret\r\na=ice-pwd:other\n";
@@ -508,6 +596,8 @@ int main() {
     test_oauth_interval();
     test_profiles();
     test_sdp_redact();
+    test_debug_sanitize();
+    test_debug_report_file();
     test_cover_ids();
     if (g_fails) {
         std::fprintf(stderr, "%d check(s) failed\n", g_fails);

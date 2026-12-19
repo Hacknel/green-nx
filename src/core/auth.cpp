@@ -1,8 +1,11 @@
 #include "auth.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
+
+#include "debug_report.hpp"
 
 #include "../../vendor/json.hpp"
 
@@ -22,17 +25,23 @@ constexpr const char* kTokenUrl =
 
 json parse_json(const HttpResponse& response, const char* label) {
     json parsed = json::parse(response.body, nullptr, false);
-    if (parsed.is_discarded())
-        throw std::runtime_error(std::string(label) + ": invalid JSON: " +
-                                 response.body.substr(0, 300));
+    if (parsed.is_discarded()) {
+        debug_report_event("auth", std::string(label) + ": invalid JSON");
+        throw std::runtime_error(std::string(label) + ": invalid JSON");
+    }
     return parsed;
 }
 
 json expect_ok(const HttpResponse& response, const char* label) {
-    if (!response.ok())
+    if (!response.ok()) {
+        std::string summary = summarize_service_body(response.body);
+        debug_report_event("auth", std::string(label) + " rejected http=" +
+                                       std::to_string(response.status) + " " +
+                                       summary);
         throw std::runtime_error(std::string(label) + " failed with HTTP " +
                                  std::to_string(response.status) + ": " +
-                                 response.body.substr(0, 300));
+                                 summary);
+    }
     return parse_json(response, label);
 }
 
@@ -74,10 +83,12 @@ void XboxAuth::load_refresh_token() {
 }
 
 DeviceCode XboxAuth::request_device_code() {
+    debug_report_event("auth", "device-code request start");
     std::string body = std::string("client_id=") + kClientId +
                        "&scope=" + Http::urlencode(kScope);
     json response =
         expect_ok(http_.post(kDeviceCodeUrl, body, kFormHeaders), "device code");
+    debug_report_event("auth", "device-code request finished");
 
     DeviceCode code;
     code.user_code = response.at("user_code");
@@ -120,16 +131,22 @@ PollResult XboxAuth::poll_device_code(DeviceCode& code) {
         if (kind == "authorization_pending" || kind == "slow_down") {
             code.interval_secs =
                 device_code_poll_interval(kind, code.interval_secs);
+            if (kind == "slow_down")
+                debug_report_event("auth", "device-code poll slow_down interval_s=" +
+                                               std::to_string(code.interval_secs));
             return PollResult::Pending;
         }
-        if (kind == "expired_token" || kind == "bad_verification_code")
+        if (kind == "expired_token" || kind == "bad_verification_code") {
+            debug_report_event("auth", "device-code poll expired");
             return PollResult::Expired;
-        throw std::runtime_error("device code poll rejected: " +
-                                 error.value("error_description", kind));
+        }
+        debug_report_event("auth", "device-code poll rejected error=" + kind);
+        throw std::runtime_error("device code poll rejected: " + kind);
     }
 
     json token = parse_json(response, "device code poll");
     save_refresh_token(token.at("refresh_token"));
+    debug_report_event("auth", "device-code poll authorized");
     return PollResult::Authorized;
 }
 
@@ -137,20 +154,33 @@ std::string XboxAuth::refresh_user_token() {
     if (refresh_token_.empty())
         throw std::runtime_error("not signed in — run login first");
 
+    debug_report_event("auth", "token refresh start");
+    const auto started = std::chrono::steady_clock::now();
     std::string body = std::string("client_id=") + kClientId +
                        "&grant_type=refresh_token&refresh_token=" +
                        refresh_token_ + "&scope=" + Http::urlencode(kScope);
     HttpResponse response = http_.post(kTokenUrl, body, kFormHeaders);
+    const long duration_ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count());
     if (!response.ok()) {
         json error = parse_json(response, "token refresh");
+        debug_report_event("auth", "token refresh failed http=" +
+                                       std::to_string(response.status) +
+                                       " duration_ms=" +
+                                       std::to_string(duration_ms) + " " +
+                                       summarize_service_body(response.body));
         if (error.value("error", "") == "invalid_grant") {
             logout();
             throw std::runtime_error(
                 "saved login expired; please sign in again");
         }
-        throw std::runtime_error("token refresh failed: " +
-                                 response.body.substr(0, 300));
+        throw std::runtime_error("token refresh failed with HTTP " +
+                                 std::to_string(response.status));
     }
+    debug_report_event("auth", "token refresh finished duration_ms=" +
+                                   std::to_string(duration_ms));
 
     json token = parse_json(response, "token refresh");
     save_refresh_token(token.at("refresh_token"));
@@ -243,6 +273,8 @@ bool apply_preferred_region(EndpointCredentials& credentials,
 }
 
 StreamingCredentials XboxAuth::fetch_streaming_credentials() {
+    debug_report_event("auth", "streaming credential chain start");
+    const auto started = std::chrono::steady_clock::now();
     std::string access_token = refresh_user_token();
     std::string user_token = xsts_user_authenticate(access_token);
     auto [gssv_token, uhs] =
@@ -273,6 +305,18 @@ StreamingCredentials XboxAuth::fetch_streaming_credentials() {
         credentials.cloud_f2p = std::nullopt;
         credentials.cloud_f2p_error = error.what();
     }
+    const long duration_ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count());
+    debug_report_event(
+        "auth",
+        std::string("streaming credential chain finished duration_ms=") +
+            std::to_string(duration_ms) +
+            " cloud=" + (credentials.cloud.host.empty() ? "unavailable" : "ready") +
+            " home=" + (credentials.home.host.empty() ? "unavailable" : "ready") +
+            " f2p=" + (credentials.cloud_f2p ? "ready" : "unavailable") +
+            " regions=" + std::to_string(credentials.cloud.regions.size()));
     return credentials;
 }
 

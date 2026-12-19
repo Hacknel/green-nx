@@ -56,7 +56,7 @@ bool AudioPlayer::init() {
     // check drop the whole new stream (intermittent no-audio until reconnect).
     reorder_.reset();
     inbox_.clear();
-    received_ = played_ = failed_ = lost_ = 0;
+    received_ = played_ = failed_ = lost_ = plc_ = 0;
     underruns_ = dropped_samples_ = frames_ = out_samples_ = 0;
     adj_ppm_ = 0;
     ema_ms_ = 0;
@@ -177,6 +177,7 @@ void AudioPlayer::thread_main() {
                         opus_decode(decoder_, nullptr, 0, pcm_.data(),
                                     conceal, 0);
                     if (concealed <= 0) break;
+                    plc_.fetch_add(1, std::memory_order_relaxed);
                     push_pcm(pcm_.data(), concealed * kChannels);
                 }
             }
@@ -385,6 +386,7 @@ AudioPlayer::Stats AudioPlayer::stats() const {
     s.played = played_.load(std::memory_order_relaxed);
     s.failed = failed_.load(std::memory_order_relaxed);
     s.lost = lost_.load(std::memory_order_relaxed);
+    s.plc = plc_.load(std::memory_order_relaxed);
     s.underruns = underruns_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(inbox_mutex_);

@@ -1,5 +1,9 @@
 # green-nx
 
+**Hacknel Fork** of the original project by [@rmrf404](https://github.com/rmrf404/green-nx).
+Maintained by [@Hacknel](https://github.com/Hacknel/green-nx).
+Upstream version base: `v1.0.31pre2`. The fork build id is the short commit SHA.
+
 A standalone, open-source **Xbox Cloud Gaming (xCloud) client for the Nintendo
 Switch** (homebrew). Sign in with your Microsoft account and stream your Game
 Pass library natively — WebRTC connection, hardware H.264 decoding and
@@ -90,6 +94,9 @@ Xbox button, stream budget, streaming region, preferred source when a console
 is linked, debug HUD, library order, library A button, accounts, and sign out.
 Silent library failures are appended to `library-log.txt` on the SD card.
 
+Every launch writes `sdmc:/switch/green-nx/debug-report.txt`. Copy that file
+from the SD card for diagnosis. See [DEBUG_REPORT.md](DEBUG_REPORT.md).
+
 ## Build
 
 No local toolchain needed — everything builds inside the
@@ -167,3 +174,5 @@ implements a client for a service you already pay for.
 ## License
 
 [GPL-3.0](LICENSE)
+
+Fork maintained by @Hacknel. Original project by @rmrf404.

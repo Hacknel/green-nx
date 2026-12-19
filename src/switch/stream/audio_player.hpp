@@ -63,6 +63,7 @@ public:
         uint32_t played = 0;       // packets decoded + buffered
         uint32_t failed = 0;       // opus decode failures
         uint32_t lost = 0;         // sequence gaps the reorder buffer skipped
+        uint32_t plc = 0;          // Opus concealment frames emitted
         uint32_t overflow = 0;     // inbox hit its cap
         uint32_t discarded = 0;    // packets dropped to keep the inbox bounded
         uint32_t underruns = 0;    // ring ran dry -> emitted silence
@@ -129,6 +130,7 @@ private:
     std::atomic<uint32_t> played_{0};
     std::atomic<uint32_t> failed_{0};
     std::atomic<uint32_t> lost_{0};
+    std::atomic<uint32_t> plc_{0};
     std::atomic<uint32_t> underruns_{0};
     std::atomic<uint32_t> dropped_samples_{0};
     std::atomic<uint32_t> frames_{0};
