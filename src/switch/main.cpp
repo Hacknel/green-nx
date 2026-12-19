@@ -10,6 +10,7 @@
 #endif
 
 #include <sys/stat.h>
+#include <ctime>
 #include <unistd.h>  // rmdir: removing an account's directory
 
 #include <algorithm>
@@ -864,6 +865,12 @@ void start_library_load(App& app, bool force_refresh) {
             // Without cloud there is nothing new to cache: keep the last good
             // list instead of overwriting it with an empty one.
             if (app.cloud_error.empty()) save_games_cache(games);
+            debug_report_event(
+                "catalog",
+                "loaded titles=" + std::to_string(games.size()) +
+                    " playable=" + std::to_string(playable.size()) +
+                    " cloud=" +
+                    (app.cloud_error.empty() ? "ready" : "unavailable"));
             app.games = std::move(games);
             app.load_state = 1;
         } catch (const std::exception& error) {
@@ -1336,7 +1343,24 @@ void launch_stream(App& app, bool home) {
         if (g_accounts[i].id == g_active_account) account_index = i;
     app.engine->set_account_index(account_index);
     app.engine->set_region_bypass(app.settings.region != 0);
+    app.engine->set_launch_title(app.launch_game.name, app.launch_game.owned,
+                                 app.launch_game.in_subscription,
+                                 app.launch_game.ad_playable);
     app.stream_started = SDL_GetTicks64();
+    debug_report_event(
+        "launch",
+        std::string("attempt title=") + app.launch_game.title_id +
+            " name=" + app.launch_game.name +
+            " offer=" +
+            (app.launching_home
+                 ? "home"
+                 : app.launch_game.needs_ad_offering() ? "xgpuwebf2p"
+                                                       : "xgpuweb") +
+            " owned=" + (app.launch_game.owned ? "yes" : "no") +
+            " subscription=" + (app.launch_game.in_subscription ? "yes" : "no") +
+            " quality=" + std::to_string(app.settings.quality) +
+            " region=" +
+            (app.settings.stream_region.empty() ? "Automatic" : "selected"));
     if (app.launching_home)
         app.engine->start_home(selected_console(app).server_id, tier, locale);
     else
@@ -2745,12 +2769,17 @@ int main(int argc, char** argv) {
     // service limit -- an oversized config makes socketInitialize() fail. If it
     // still fails, tear down cleanly and fall back to the guaranteed default,
     // otherwise no socket gets created at all (sendto-before-init).
+    bool socket_512k = false;
+    bool socket_default = false;
     {
         SocketInitConfig cfg = *socketGetDefaultInitConfig();
         cfg.udp_rx_buf_size = 0x80000;  // 512 KB (default ~42 KB)
         if (R_FAILED(socketInitialize(&cfg))) {
             socketExit();
             socketInitializeDefault();
+            socket_default = true;
+        } else {
+            socket_512k = true;
         }
     }
     plInitialize(PlServiceType_User);
@@ -2770,6 +2799,22 @@ int main(int argc, char** argv) {
     debug_report_event("app", std::string("green-nx start version=v") +
                                   GNX_VERSION + " build=" + GNX_BUILD +
                                   " fork=Hacknel upstream=rmrf404");
+    {
+        std::time_t now = std::time(nullptr);
+        std::tm utc{};
+        gmtime_r(&now, &utc);
+        int year = utc.tm_year + 1900;
+        debug_report_event("app",
+                           "clock_unix=" + std::to_string(static_cast<long long>(now)) +
+                               " clock_year=" + std::to_string(year) +
+                               " clock_sane=" +
+                               (year >= 2024 && year <= 2035 ? "yes" : "no"));
+    }
+#ifdef __SWITCH__
+    debug_report_event("socket",
+                       std::string("udp_rx requested=524288 init=") +
+                           (socket_512k ? "512k" : socket_default ? "default" : "unknown"));
+#endif
 #ifdef __SWITCH__
     debug_report_event(
         "app",

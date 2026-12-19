@@ -229,6 +229,9 @@ std::string sanitize_diagnostic(const std::string& text) {
     redact_after(out, "a=ice-pwd:");
     redact_after(out, "ice-pwd");
     redact_after(out, "password");
+    redact_after(out, "accesskey");
+    redact_after(out, "clientappinstallid");
+    redact_after(out, "a=ice-ufrag:");
     redact_mac(out);
     redact_ipv4(out);
     redact_ipv6(out);
@@ -382,6 +385,15 @@ void debug_report_http(const char* method, const std::string& url,
     std::string line = std::string(method ? method : "?") + " " +
                        diagnostic_endpoint(url) + " duration_ms=" +
                        std::to_string(duration_ms);
+    if (response) {
+        line += " curl=" + std::to_string(response->curl_code);
+        line += " stage=";
+        line += http_failure_stage(response->curl_code, response->timing);
+        if (response->os_errno)
+            line += " errno=" + std::to_string(response->os_errno);
+        if (response->ssl_verify_result >= 0)
+            line += " ssl_verify=" + std::to_string(response->ssl_verify_result);
+    }
     if (transport_error) {
         line += " transport=";
         line += transport_error;

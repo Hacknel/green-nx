@@ -13,6 +13,8 @@
 #include "../src/core/auth.hpp"
 #include "../src/core/catalog.hpp"
 #include "../src/core/debug_report.hpp"
+#include "../src/core/http.hpp"
+#include <curl/curl.h>
 #include "../src/core/sdp_redact.hpp"
 #include "../src/core/session.hpp"
 #include "../src/core/stream_profile.hpp"
@@ -447,6 +449,7 @@ void test_debug_sanitize() {
         "Authorization: Bearer abc.def.ghi refresh_token=SECRET "
         "gsToken=GSTOKEN device_code=DEV user_code=ABCD-EFGH "
         "a=ice-pwd:hunter2 Cookie: session=xyz "
+        "accessKey=KEY123 clientAppInstallId=INSTALL99 "
         "peer 203.0.113.9 and 2001:db8:85a3::8a2e:370:7334 "
         "mac aa:bb:cc:dd:ee:ff";
     const std::string clean = gnx::sanitize_diagnostic(raw);
@@ -460,6 +463,15 @@ void test_debug_sanitize() {
     EXPECT(clean.find("203.0.113.9") == std::string::npos);
     EXPECT(clean.find("2001:db8") == std::string::npos);
     EXPECT(clean.find("aa:bb:cc:dd:ee:ff") == std::string::npos);
+    EXPECT(clean.find("KEY123") == std::string::npos);
+    EXPECT(clean.find("INSTALL99") == std::string::npos);
+    gnx::HttpTiming timing;
+    EXPECT(std::string(gnx::http_failure_stage(CURLE_COULDNT_RESOLVE_HOST,
+                                               timing)) == "dns");
+    EXPECT(std::string(gnx::http_failure_stage(CURLE_PEER_FAILED_VERIFICATION,
+                                               timing)) == "tls");
+    EXPECT(std::string(gnx::http_failure_stage(CURLE_OPERATION_TIMEDOUT,
+                                               timing)) == "transfer");
 
     EXPECT(gnx::diagnostic_endpoint(
                "https://uks.gssv-play-prod.xboxlive.com/v5/sessions/cloud/"

@@ -1,0 +1,27 @@
+diff --git a/src/socket.c b/src/socket.c
+--- a/src/socket.c	2026-12-19 19:09:14.437462914 +0000
++++ b/src/socket.c	2026-12-19 19:09:14.437462914 +0000
+@@ -66,10 +66,20 @@
+     }
+ 
+     // Large receive buffer so a burst (e.g. a multi-hundred-KB keyframe) is not
+-    // dropped before the worker can drain it.
++    // dropped before the worker can drain it. A failed setsockopt is ignored:
++    // the process-wide UDP buffer from socketInitialize stays in force.
+     int rcvbuf = 4 * 1024 * 1024;
+-    if (setsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0) {
+-      LOGW("SO_RCVBUF failed. ignore");
++    int rcv_rc = setsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
++    int rcv_errno = rcv_rc < 0 ? errno : 0;
++    int effective = -1;
++    socklen_t effective_len = sizeof(effective);
++    if (getsockopt(udp_socket->fd, SOL_SOCKET, SO_RCVBUF, &effective, &effective_len) < 0)
++      effective = -1;
++    if (rcv_rc < 0) {
++      LOGW("SO_RCVBUF failed. ignore requested=%d errno=%d effective=%d", rcvbuf, rcv_errno,
++           effective);
++    } else {
++      LOGI("SO_RCVBUF requested=%d effective=%d", rcvbuf, effective);
+     }
+ 
+     if ((ret = bind(udp_socket->fd, sa, sock_len)) < 0) {

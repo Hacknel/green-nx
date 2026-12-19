@@ -173,6 +173,9 @@ HttpResponse Http::request(const char* method, const std::string& url,
             std::chrono::steady_clock::now() - started)
             .count());
     fill_timing(curl, response.timing);
+    response.curl_code = static_cast<int>(code);
+    curl_easy_getinfo(curl, CURLINFO_OS_ERRNO, &response.os_errno);
+    curl_easy_getinfo(curl, CURLINFO_SSL_VERIFYRESULT, &response.ssl_verify_result);
     if (list) curl_slist_free_all(list);
     if (code != CURLE_OK) {
         // For TLS failures, name the address the console actually reached: a
@@ -180,24 +183,15 @@ HttpResponse Http::request(const char* method, const std::string& url,
         // not OK via 127.0.0.1" instead of a guessing game (#58). Only for
         // TLS-class errors -- there a connection certainly happened on THIS
         // attempt, so the handle's last-connection info cannot be stale.
-        std::string peer;
-        if (code == CURLE_PEER_FAILED_VERIFICATION ||
-            code == CURLE_SSL_CONNECT_ERROR) {
-            char* peer_ip = nullptr;
-            curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &peer_ip);
-            if (peer_ip && *peer_ip) peer = std::string(" via ") + peer_ip;
-        }
         std::string detail;
         if (error_buf[0]) detail = std::string(" [") + error_buf + "]";
-        long os_errno = 0;
         curl_off_t downloaded = 0;
-        curl_easy_getinfo(curl, CURLINFO_OS_ERRNO, &os_errno);
         curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD_T, &downloaded);
-        detail += " <errno=" + std::to_string(os_errno) + " got=" +
+        detail += " <errno=" + std::to_string(response.os_errno) + " got=" +
                   std::to_string(static_cast<long long>(downloaded)) + "B>";
         std::string message = std::string("HTTP request failed: ") +
                               curl_easy_strerror(code) + detail + " (" + url +
-                              peer + ")";
+                              ")";
         notify(method, url, &response, duration_ms, message.c_str());
         throw std::runtime_error(message);
     }
@@ -205,6 +199,32 @@ HttpResponse Http::request(const char* method, const std::string& url,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
     notify(method, url, &response, duration_ms, nullptr);
     return response;
+}
+
+const char* http_failure_stage(int curl_code, const HttpTiming& timing) {
+    switch (curl_code) {
+        case CURLE_COULDNT_RESOLVE_HOST:
+        case CURLE_COULDNT_RESOLVE_PROXY:
+            return "dns";
+        case CURLE_COULDNT_CONNECT:
+            return "connect";
+        case CURLE_SSL_CONNECT_ERROR:
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CERTPROBLEM:
+        case CURLE_SSL_CIPHER:
+            return "tls";
+        case CURLE_OPERATION_TIMEDOUT:
+            if (timing.dns_ms == 0) return "dns";
+            if (timing.connect_ms > 0 && timing.tls_ms == timing.connect_ms)
+                return "connect";
+            if (timing.tls_ms > 0 && timing.ttfb_ms == timing.tls_ms)
+                return "tls";
+            return "transfer";
+        case CURLE_OK:
+            return "ok";
+        default:
+            return "transfer";
+    }
 }
 
 }  // namespace gnx

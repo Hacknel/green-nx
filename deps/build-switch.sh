@@ -151,6 +151,7 @@ apply_patch() {
   fi
 }
 apply_patch "$LIBPEER_DIR" "$DEPS_DIR/patches/libpeer-switch.patch"
+apply_patch "$LIBPEER_DIR" "$DEPS_DIR/patches/libpeer-rcvbuf-diag.patch"
 apply_patch "$LIBPEER_DIR/third_party/mbedtls" "$DEPS_DIR/patches/mbedtls-switch.patch"
 apply_patch "$LIBPEER_DIR/third_party/usrsctp" "$DEPS_DIR/patches/usrsctp-switch.patch"
 
