@@ -162,6 +162,32 @@ void redact_mac(std::string& text) {
     text.swap(out);
 }
 
+void redact_uuid(std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        if (i + 36 <= text.size()) {
+            bool uuid = true;
+            for (int n = 0; n < 36 && uuid; ++n) {
+                char c = text[i + static_cast<size_t>(n)];
+                if (n == 8 || n == 13 || n == 18 || n == 23)
+                    uuid = c == '-';
+                else
+                    uuid = is_hex(c);
+            }
+            bool before = i == 0 || !is_hex(text[i - 1]);
+            bool after = i + 36 >= text.size() || !is_hex(text[i + 36]);
+            if (uuid && before && after) {
+                out += "{uuid}";
+                i += 36;
+                continue;
+            }
+        }
+        out.push_back(text[i++]);
+    }
+    text.swap(out);
+}
+
 void redact_ipv6(std::string& text) {
     // Full or compressed IPv6, including Teredo. Leave clock times alone by
     // requiring at least two colons.
@@ -232,6 +258,7 @@ std::string sanitize_diagnostic(const std::string& text) {
     redact_after(out, "accesskey");
     redact_after(out, "clientappinstallid");
     redact_after(out, "a=ice-ufrag:");
+    redact_uuid(out);
     redact_mac(out);
     redact_ipv4(out);
     redact_ipv6(out);

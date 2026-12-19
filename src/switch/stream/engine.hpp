@@ -232,6 +232,7 @@ private:
     std::atomic<bool> first_decoded_{false};
     std::atomic<bool> first_presented_{false};
     uint64_t peak_used_memory_ = 0;
+    uint64_t heap_peak_ = 0;
     float last_loss_pct_ = 0;
     std::string launch_name_;
     bool launch_owned_ = false;

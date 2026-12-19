@@ -2,7 +2,7 @@
 
 **Hacknel Fork** of the original project by [@rmrf404](https://github.com/rmrf404/green-nx).
 Maintained by [@Hacknel](https://github.com/Hacknel/green-nx).
-Upstream version base: `v1.0.31pre2`. The fork build id is the short commit SHA.
+Fork version: `v1.0.31pre3`. Upstream base: `v1.0.31pre2`. The fork build id is the short commit SHA.
 
 A standalone, open-source **Xbox Cloud Gaming (xCloud) client for the Nintendo
 Switch** (homebrew). Sign in with your Microsoft account and stream your Game

@@ -304,6 +304,13 @@ StreamingCredentials XboxAuth::fetch_streaming_credentials() {
     } catch (const std::exception& error) {
         credentials.cloud_f2p = std::nullopt;
         credentials.cloud_f2p_error = error.what();
+        if (credentials.cloud_f2p_error.find("OfferingAccessDenied") !=
+            std::string::npos)
+            debug_report_event(
+                "auth",
+                "xgpuwebf2p OfferingAccessDenied; cloud login remains " +
+                    std::string(credentials.cloud.host.empty() ? "unavailable"
+                                                               : "ready"));
     }
     const long duration_ms = static_cast<long>(
         std::chrono::duration_cast<std::chrono::milliseconds>(

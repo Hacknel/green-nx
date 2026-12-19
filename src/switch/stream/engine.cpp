@@ -8,6 +8,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdarg>
+#include <malloc.h>
 #include <sstream>
 #include <cstring>
 
@@ -187,17 +188,29 @@ void Engine::sample_metrics(float mbps, float loss_pct) {
         " audio_decode_gap_ms=" + std::to_string(audio.decode_gap_ms) +
         " audio_arrival_max_ms=" + std::to_string(audio_arrival_max_ms_.load());
 #ifdef __SWITCH__
-    u64 used = 0, total = 0;
+    // UsedMemorySize/TotalMemorySize are the process memory pool, not the
+    // heap. In title mode that pool is reserved up front, so the two stay
+    // nearly equal even when the heap still has free space.
+    u64 used = 0, total = 0, heap_region = 0;
     if (R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize,
                                CUR_PROCESS_HANDLE, 0))) {
         if (used > peak_used_memory_) peak_used_memory_ = used;
-        line += " mem_used=" + std::to_string(used);
+        line += " proc_mem_used=" + std::to_string(used);
     }
     if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize,
                                CUR_PROCESS_HANDLE, 0)))
-        line += " mem_total=" + std::to_string(total);
+        line += " proc_mem_total=" + std::to_string(total);
     if (peak_used_memory_)
-        line += " mem_peak=" + std::to_string(peak_used_memory_);
+        line += " proc_mem_peak=" + std::to_string(peak_used_memory_);
+    if (R_SUCCEEDED(svcGetInfo(&heap_region, InfoType_HeapRegionSize,
+                               CUR_PROCESS_HANDLE, 0)))
+        line += " heap_region=" + std::to_string(heap_region);
+    struct mallinfo heap = mallinfo();
+    if (static_cast<u64>(heap.uordblks) > heap_peak_)
+        heap_peak_ = static_cast<u64>(heap.uordblks);
+    line += " heap_used=" + std::to_string(heap.uordblks) +
+            " heap_free=" + std::to_string(heap.fordblks) +
+            " heap_peak=" + std::to_string(heap_peak_);
     line += appletGetOperationMode() == AppletOperationMode_Console
                 ? " mode=docked"
                 : " mode=handheld";
@@ -992,9 +1005,14 @@ void Engine::worker() {
                         session_state_name(state) + " (poll " +
                         std::to_string(poll) + ")");
                 }
-                set_status(std::string("Waiting for a server · ") +
-                           session_state_name(state) + " · poll " +
-                           std::to_string(poll + 1));
+                if (state == SessionState::WaitingForResources)
+                    set_status("Xbox is allocating a cloud server. This may "
+                               "take several minutes. · poll " +
+                               std::to_string(poll + 1));
+                else
+                    set_status(std::string("Waiting for a server · ") +
+                               session_state_name(state) + " · poll " +
+                               std::to_string(poll + 1));
                 if (state == SessionState::ReadyToConnect && !connected) {
                     set_status("Authenticating...");
                     session.connect(auth_.fetch_passport_token());
