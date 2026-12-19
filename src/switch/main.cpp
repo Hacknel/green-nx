@@ -370,6 +370,7 @@ struct App {
     // sign-in
     DeviceCode device_code;
     std::atomic<int> signin_state{0};  // 0 running, 1 ok, 2 restart, 3 error
+    bool signin_code_expired = false;  // previous device code timed out
     std::string signin_error;
     std::thread worker;
     std::atomic<bool> abort_http{false};  // exit: unblock worker HTTP calls
@@ -635,7 +636,8 @@ void push_history(App& app, const std::string& id) {
 
 // ---- background work ------------------------------------------------------
 
-void start_signin(App& app) {
+void start_signin(App& app, bool code_expired = false) {
+    app.signin_code_expired = code_expired;
     app.signin_state = 0;
     app.worker = std::thread([&app] {
         try {
@@ -740,9 +742,12 @@ void start_library_load(App& app, bool force_refresh) {
             std::vector<Game*> playable;
             for (Game& game : games)
                 if (game.playable()) playable.push_back(&game);
-            app.status = "Resolving names and covers (" +
-                         std::to_string(playable.size()) + " of " +
-                         std::to_string(games.size()) + " titles)...";
+            // N is the playable library. M is the whole catalog, kept so
+            // search can answer for titles this account cannot launch yet.
+            app.status = "Loading names for " +
+                         std::to_string(playable.size()) +
+                         " playable titles. Search covers all " +
+                         std::to_string(games.size()) + ".";
             // Only the playable ones: the full catalog would be ~130 MB of
             // store metadata. The rest resolve lazily as search surfaces them.
             fetch_names(http, playable);
@@ -911,7 +916,7 @@ std::string keyboard_input(const std::string& initial) {
     char buffer[256] = {};
     if (R_FAILED(swkbdCreate(&keyboard, 0))) return initial;
     swkbdConfigMakePresetDefault(&keyboard);
-    swkbdConfigSetGuideText(&keyboard, "Search your library");
+    swkbdConfigSetGuideText(&keyboard, "Search the xCloud catalog");
     swkbdConfigSetInitialText(&keyboard, initial.c_str());
     Result rc = swkbdShow(&keyboard, buffer, sizeof(buffer));
     swkbdClose(&keyboard);
@@ -1153,8 +1158,11 @@ void draw_signin(App& app) {
 
     // Below the QR caption, not beside it: at 1080p the two would touch.
     app.gfx.spinner(gfx::kWidth / 2 - 140, 798, SDL_GetTicks());
-    app.gfx.text("Waiting for you to sign in…", gfx::kWidth / 2 - 90, 790,
-                 gfx::FontSize::Small, gfx::kTextDim);
+    app.gfx.text(app.signin_code_expired
+                     ? "Code expired. Use the new code…"
+                     : "Waiting for you to sign in…",
+                 gfx::kWidth / 2 - 90, 790, gfx::FontSize::Small,
+                 app.signin_code_expired ? gfx::kWarn : gfx::kTextDim);
     draw_hints(app, {{"ZL", "Settings · region bypass"}, {"B", "Exit"}});
 }
 
@@ -1515,6 +1523,11 @@ void draw_library(App& app) {
         else if (app.tab == LibraryTab::History)
             draw_empty_state(app, "…", gfx::kTextDim, "Nothing played yet",
                              "Games you launch appear here", nullptr, "");
+        else if (!app.cloud_error.empty() && app.settings.region != 0)
+            draw_empty_state(app, "", gfx::kWarn,
+                             "Xbox Cloud Gaming isn't available here",
+                             "Region bypass is on · press", "ZL",
+                             "to try another region, then ZR");
         else if (!app.cloud_error.empty())
             draw_empty_state(app, "", gfx::kWarn,
                              "Xbox Cloud Gaming isn't available here",
@@ -1551,9 +1564,10 @@ void draw_library(App& app) {
         draw_card(app, app.games[app.visible[app.cursor]], card, true);
     }
 
-    draw_hints(app, {{"A", "Details", true},
+    draw_hints(app, {{"A", app.settings.quick_launch == 1 ? "Play" : "Details",
+                      true},
                      {"X", "Favorite"},
-                     {"Y", "Search"},
+                     {"Y", "Search all"},
                      {"ZR", "Refresh"},
                      {"ZL", "Settings"},
                      {"+", "Exit"}});
@@ -2086,6 +2100,9 @@ std::string friendly_error(const std::string& raw) {
         return "Couldn't reach Microsoft sign-in (DNS). Check your connection; "
                "on a shared PC or phone hotspot, set a manual DNS such as "
                "1.1.1.1 on the console.";
+    if (has("ssl") || has("certificate"))
+        return "Secure connection to Microsoft failed. Check the console date "
+               "and time, DNS, and Atmosphère hosts files, then retry.";
     if (has("timed out") || has("timeout"))
         return "The connection timed out. Check your network and try again.";
     if (has("connection refused") || has("connect to host") ||
@@ -2336,9 +2353,14 @@ void draw_fatal(App& app) {
         app.gfx.fill(tip, gfx::kSurface);
         app.gfx.frame(tip, gfx::kWarn, 2);
         app.gfx.fill({tip.x + 28, tip.y + 28, 8, 94}, gfx::kWarn);
-        app.gfx.text("Xbox Cloud Gaming may be unavailable in your region.",
+        const bool bypass_on = app.settings.region != 0;
+        app.gfx.text(bypass_on
+                         ? "Region bypass is already on, and cloud gaming is still unavailable."
+                         : "Xbox Cloud Gaming may be unavailable in your region.",
                      tip.x + 64, tip.y + 22, gfx::FontSize::Note, gfx::kText);
-        app.gfx.text("Press ZL for Settings, turn on Region bypass, then X.",
+        app.gfx.text(bypass_on
+                         ? "Press ZL for Settings, try another region, then X."
+                         : "Press ZL for Settings, turn on Region bypass, then X.",
                      tip.x + 64, tip.y + 74, gfx::FontSize::Note,
                      gfx::kTextDim);
     }
@@ -2713,7 +2735,7 @@ int main(int argc, char** argv) {
                     start_library_load(app, false);
                 } else if (app.signin_state == 2) {
                     join_worker(app);
-                    start_signin(app);
+                    start_signin(app, true);
                 } else if (app.signin_state == 3) {
                     join_worker(app);
                     app.fatal = app.signin_error;

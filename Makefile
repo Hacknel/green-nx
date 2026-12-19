@@ -24,7 +24,8 @@ ROMFS    := romfs
 DEFINES := -DGNX_VERSION=\"$(APP_VERSION)\"
 
 # Native streaming switches on automatically once the WebRTC deps are built
-# (bash deps/build-switch.sh). Until then the app falls back to libnxbox.
+# (bash deps/build-switch.sh). Until those archives exist, the Switch build
+# stops before linking the streaming engine.
 GNXROOT := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))
 ifneq ($(strip $(wildcard $(GNXROOT)deps/switch/lib/libpeer.a)),)
 DEFINES     += -DGNX_NATIVE_STREAM

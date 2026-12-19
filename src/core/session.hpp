@@ -83,4 +83,9 @@ std::string sdp_force_stereo(const std::string& sdp);
 // Scale the offered H264 decode caps (max-fs/max-mbps) from 720p to 1080p60.
 std::string sdp_scale_video_caps_1080(const std::string& sdp);
 
+// Decode an expanded Teredo IPv6 address (RFC 4380) to the embedded IPv4
+// address and UDP port. Returns false if `addr` is not a full Teredo address.
+// receive_ice_candidates() uses this; the host tests call it directly.
+bool decode_teredo(const std::string& addr, std::string* ipv4, int* port);
+
 }  // namespace gnx
