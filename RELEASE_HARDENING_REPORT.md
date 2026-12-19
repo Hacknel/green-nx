@@ -3,7 +3,7 @@
 **Fecha:** 2026-12-19  
 **Rama:** `cursor/release-hardening-c1a9`  
 **SHA base:** `b02fea21122e49fee3f5e2d50b1423c5031d5de9`  
-**SHA final:** se completa en el commit de esta rama; el valor exacto queda en `git rev-parse HEAD` después del commit.  
+**SHA final:** `ebe8907ea74fc6d29674f4d1936dcf6d89b795c6`  
 **NRO candidato:** `/workspace/green-nx.nro`  
 **Tamaño del NRO:** 23 258 139 bytes  
 **SHA-256 del NRO:** `202a5adbc48b15a929730d092f222c4dc9b53327d1fbaab332c0594afbbf52bc`
@@ -155,4 +155,4 @@ La nota de GCC sobre `std::pair` en `main.cpp` ya existía y no es un error.
 ## 14. Commit
 
 Base: `b02fea21122e49fee3f5e2d50b1423c5031d5de9`  
-Final: el commit local de `cursor/release-hardening-c1a9`.
+Final: `ebe8907ea74fc6d29674f4d1936dcf6d89b795c6`
