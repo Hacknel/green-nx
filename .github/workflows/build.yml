@@ -32,7 +32,9 @@ jobs:
         run: bash deps/build-switch.sh
 
       - name: Build green-nx.nro
-        run: docker run --rm -v "$PWD":/src -w /src devkitpro/devkita64 make
+        run: |
+          BUILD=$(git rev-parse --short=7 HEAD)
+          docker run --rm -v "$PWD":/src -w /src -e GNX_BUILD="$BUILD" devkitpro/devkita64 make GNX_BUILD="$BUILD"
 
       - name: Verify artifact
         run: ls -l green-nx.nro
