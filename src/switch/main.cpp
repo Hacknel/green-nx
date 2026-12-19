@@ -421,6 +421,7 @@ struct App {
     bool revive_combo_latch = false;  // ZL+ZR+up held: one recovery per press
     bool deko_active = false;  // deko3d owns the display (SDL suspended)
     Uint32 last_input_ms = 0;  // input pacing during deko3d streaming
+    uint32_t last_stream_buttons = 0;  // send a button edge before the 8 ms tick
 #ifdef __SWITCH__
     SwitchRumble rumble;  // server vibration reports -> HD rumble
 #endif
@@ -3356,13 +3357,31 @@ int main(int argc, char** argv) {
             // rate; sending a gamepad packet every spin floods the SCTP input
             // channel ("sctp sendv error 11").
             Uint32 now = SDL_GetTicks();
-            if (now - app.last_input_ms >= 8) {
-                app.engine->send_gamepad(
-                    read_gamepad(joystick, app.settings.mapping,
-                        kDeadzoneValues[app.settings.deadzone],
-                        app.settings.nexus));
+            xcloud::GamepadFrame pad = read_gamepad(
+                joystick, app.settings.mapping,
+                kDeadzoneValues[app.settings.deadzone], app.settings.nexus);
+            uint32_t buttons =
+                (pad.nexus ? 1u << 0 : 0) | (pad.menu ? 1u << 1 : 0) |
+                (pad.view ? 1u << 2 : 0) | (pad.a ? 1u << 3 : 0) |
+                (pad.b ? 1u << 4 : 0) | (pad.x ? 1u << 5 : 0) |
+                (pad.y ? 1u << 6 : 0) | (pad.dpad_up ? 1u << 7 : 0) |
+                (pad.dpad_down ? 1u << 8 : 0) | (pad.dpad_left ? 1u << 9 : 0) |
+                (pad.dpad_right ? 1u << 10 : 0) |
+                (pad.left_shoulder ? 1u << 11 : 0) |
+                (pad.right_shoulder ? 1u << 12 : 0) |
+                (pad.left_thumb ? 1u << 13 : 0) |
+                (pad.right_thumb ? 1u << 14 : 0) |
+                (pad.left_trigger > 0.0f ? 1u << 15 : 0) |
+                (pad.right_trigger > 0.0f ? 1u << 16 : 0);
+            // Sticks stay on the 8 ms cadence so a noisy stick cannot flood
+            // the reliable input channel. A button or trigger edge goes out
+            // on the next loop spin, which is about 1 ms.
+            if (buttons != app.last_stream_buttons ||
+                now - app.last_input_ms >= 8) {
+                app.engine->send_gamepad(pad);
                 apply_rumble(app);
                 app.last_input_ms = now;
+                app.last_stream_buttons = buttons;
             }
             SDL_Delay(1);  // yield between spins; present cadence is timer-driven
             continue;      // deko3d owns the frame; no SDL pass this iteration

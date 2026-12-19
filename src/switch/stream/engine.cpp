@@ -13,6 +13,10 @@ extern "C" {
 #include <libavutil/log.h>
 }
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 extern "C" void gnx_peer_log_set(void (*cb)(const char* line));
 
 #ifndef GNX_VERSION
@@ -345,9 +349,12 @@ void Engine::on_video(uint8_t* data, size_t size, void* user) {
         [self](const uint8_t* au, size_t au_size) {
             {
                 std::lock_guard<std::mutex> lock(self->video_mutex_);
-                if (self->video_queue_.size() >= kMaxQueuedVideo)
+                if (self->video_queue_.size() >= kMaxQueuedVideo) {
                     self->video_queue_.clear();
-                self->video_queue_.emplace_back(au, au + au_size);
+                    self->video_overflow_ = true;
+                }
+                if (!self->video_overflow_)
+                    self->video_queue_.emplace_back(au, au + au_size);
             }
             self->video_cv_.notify_one();  // wake the decode thread (Switch)
         },
@@ -356,6 +363,19 @@ void Engine::on_video(uint8_t* data, size_t size, void* user) {
             if (self->peer_) peer_connection_send_nack(self->peer_, pid, blp);
         },
         &want_keyframe);
+    if (self->video_overflow_) {
+        // The decode queue overflowed and the reference chain is gone.
+        // Drop the broken tail and wait for a clean IDR instead of feeding
+        // P-frames the decoder can only conceal.
+        self->video_overflow_ = false;
+        {
+            std::lock_guard<std::mutex> lock(self->video_mutex_);
+            self->video_queue_.clear();
+        }
+        self->jitter_.reset();
+        want_keyframe = true;
+        self->log("video queue overflow: waiting for a clean IDR");
+    }
     if (want_keyframe) self->request_keyframe_locked();
 }
 
@@ -643,6 +663,11 @@ const char* session_state_name(SessionState state) {
 }
 
 void Engine::worker() {
+#ifdef __SWITCH__
+    // RTP drain must stay ahead of the UI thread. Audio output stays higher
+    // still (0x1C) so a busy worker cannot starve the 10 ms playback deadline.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x24);
+#endif
     try {
         bool home = !home_server_id_.empty();
         set_status(home ? "Signing in to your Xbox..."
@@ -1648,6 +1673,37 @@ bool Engine::run_peer(GssvSession& session) {
             if (peer_) peer_connection_send_consent(peer_);
         }
 
+        // A frame can lose its last packet and then see no newer packet, so
+        // receive() never runs the hold timeout. Expire it here as well.
+        {
+            bool want_keyframe = false;
+            std::lock_guard<std::timed_mutex> lock(peer_mutex_);
+            jitter_.expire(
+                now,
+                [this](const uint8_t* au, size_t au_size) {
+                    std::lock_guard<std::mutex> video_lock(video_mutex_);
+                    if (video_queue_.size() >= kMaxQueuedVideo) {
+                        video_queue_.clear();
+                        video_overflow_ = true;
+                    }
+                    if (!video_overflow_)
+                        video_queue_.emplace_back(au, au + au_size);
+                    video_cv_.notify_one();
+                },
+                &want_keyframe);
+            if (video_overflow_) {
+                video_overflow_ = false;
+                {
+                    std::lock_guard<std::mutex> video_lock(video_mutex_);
+                    video_queue_.clear();
+                }
+                jitter_.reset();
+                want_keyframe = true;
+                log("video queue overflow: waiting for a clean IDR");
+            }
+            if (want_keyframe) request_keyframe_locked();
+        }
+
         // Only yield when idle. While video is flowing we loop right back and
         // keep draining at full speed (the select() inside paces idle cycles).
         if (!drained_any)
@@ -1667,6 +1723,9 @@ bool Engine::run_peer(GssvSession& session) {
 // whichever frame is latest, so intermediate frames are dropped at present time,
 // never skipped at decode time.
 void Engine::decode_loop() {
+    // Hardware decode feeds the present clock. Keep it above the main thread
+    // and below audio, so a late frame does not add a refresh of lag.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x28);
     while (!quit_) {
         std::vector<uint8_t> unit;
         uint32_t gen;

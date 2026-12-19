@@ -307,6 +307,7 @@ private:
     std::mutex video_mutex_;
     std::condition_variable video_cv_;  // wakes decode_loop when an AU arrives
     std::deque<std::vector<uint8_t>> video_queue_;
+    bool video_overflow_ = false;  // worker thread only
     std::atomic<bool> got_frame_{false};
     std::atomic<uint64_t> video_bytes_{0};  // RTP video bytes rx (HUD bitrate)
 

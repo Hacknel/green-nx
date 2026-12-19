@@ -38,7 +38,9 @@ with audio and full controller input.
   from the decoder to the screen
 - Opus audio, 60 fps video, three quality tiers. The client identifies itself
   as Android for 720p, Windows for 1080p, and Samsung TV for 1080p HQ.
-  Video stays H.264
+  Video stays H.264. The default picture path presents the newest frame.
+  A button press is sent as soon as it changes. A lost audio packet is
+  concealed instead of holding playback for most of a second
 - Optional **stream budget**: Full keeps the tier bitrate and 60 fps.
   Balanced lowers the requested bitrate. Battery also asks for 30 fps
 - Optional **streaming region**. Automatic keeps the region Xbox marks as
