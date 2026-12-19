@@ -66,7 +66,9 @@ std::vector<Game> fetch_catalog(Http& http, const EndpointCredentials& cloud) {
                                  std::to_string(response.status) + ": " +
                                  response.body.substr(0, 300));
 
-    json parsed = json::parse(response.body);
+    json parsed = json::parse(response.body, nullptr, false);
+    if (parsed.is_discarded())
+        throw std::runtime_error("titles request returned invalid JSON");
     std::vector<Game> games;
     for (const json& entry : parsed.value("results", json::array())) {
         std::string title_id = entry.value("titleId", "");
@@ -171,15 +173,17 @@ bool matches_query(const Game& game, const std::string& query_key) {
 }
 
 void fetch_names(Http& http, std::vector<Game>& games,
-                 const std::string& market, const std::string& language) {
+                 const std::string& market, const std::string& language,
+                 std::string* failures) {
     std::vector<Game*> pointers;
     pointers.reserve(games.size());
     for (Game& game : games) pointers.push_back(&game);
-    fetch_names(http, pointers, market, language);
+    fetch_names(http, pointers, market, language, failures);
 }
 
 void fetch_names(Http& http, const std::vector<Game*>& games,
-                 const std::string& market, const std::string& language) {
+                 const std::string& market, const std::string& language,
+                 std::string* failures) {
     // displaycatalog accepts comma-separated bigIds; keep batches modest --
     // the Details template runs to ~53 KB per product, so 20 already means a
     // ~1 MB response to hold in memory on the console.
@@ -216,9 +220,19 @@ void fetch_names(Http& http, const std::vector<Game*>& games,
             "&fieldsTemplate=Details";
 
         HttpResponse response = http.get(url);
-        if (!response.ok()) continue;  // metadata is best-effort
+        if (!response.ok()) {
+            // metadata is best-effort; keep going, and record why a batch
+            // was skipped so a blank title is diagnosable from the SD card.
+            if (failures)
+                *failures += "store batch HTTP " +
+                             std::to_string(response.status) + "\n";
+            continue;
+        }
         json parsed = json::parse(response.body, nullptr, false);
-        if (parsed.is_discarded()) continue;
+        if (parsed.is_discarded()) {
+            if (failures) *failures += "store batch returned invalid JSON\n";
+            continue;
+        }
 
         for (const json& product : parsed.value("Products", json::array())) {
             std::string product_id = product.value("ProductId", "");

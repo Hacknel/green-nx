@@ -2,6 +2,7 @@
 
 #include <curl/curl.h>
 
+#include <chrono>
 #include <mutex>
 #include <stdexcept>
 
@@ -20,6 +21,34 @@ std::string g_ca_bundle;
 std::mutex g_forwarded_mutex;
 std::string g_forwarded_for;  // guarded by g_forwarded_mutex
 
+Http::Observer g_observer = nullptr;
+
+long seconds_to_ms(double seconds) {
+    if (seconds < 0) return -1;
+    return static_cast<long>(seconds * 1000.0 + 0.5);
+}
+
+void fill_timing(CURL* curl, HttpTiming& timing) {
+    double value = 0;
+    if (curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME, &value) == CURLE_OK)
+        timing.dns_ms = seconds_to_ms(value);
+    if (curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME, &value) == CURLE_OK)
+        timing.connect_ms = seconds_to_ms(value);
+    if (curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME, &value) == CURLE_OK)
+        timing.tls_ms = seconds_to_ms(value);
+    if (curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME, &value) == CURLE_OK)
+        timing.ttfb_ms = seconds_to_ms(value);
+    if (curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &value) == CURLE_OK)
+        timing.total_ms = seconds_to_ms(value);
+}
+
+void notify(const char* method, const std::string& url,
+            const HttpResponse* response, long duration_ms,
+            const char* transport_error) {
+    Http::Observer observer = g_observer;
+    if (observer) observer(method, url, response, duration_ms, transport_error);
+}
+
 int abort_cb(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     auto* flag = static_cast<std::atomic<bool>*>(userdata);
     return (flag && flag->load()) ? 1 : 0;  // non-zero aborts the transfer
@@ -33,6 +62,8 @@ void Http::set_forwarded_for(std::string ip) {
     std::lock_guard<std::mutex> lock(g_forwarded_mutex);
     g_forwarded_for = std::move(ip);
 }
+
+void Http::set_observer(Observer observer) { g_observer = observer; }
 
 Http::Http() {
     curl_ = curl_easy_init();
@@ -89,6 +120,16 @@ HttpResponse Http::request(const char* method, const std::string& url,
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    // Stay on HTTPS and bound the hop count. CURLOPT_UNRESTRICTED_AUTH stays
+    // off (the default): libcurl then does not forward credentials to a
+    // different host. Custom Authorization headers follow the same rule on
+    // libcurl 7.58 and later.
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     // The console's ssl service is initialised with three sessions for the
     // whole process (switch-curl calls sslInitialize(0x3)) and every TLS
@@ -125,7 +166,13 @@ HttpResponse Http::request(const char* method, const std::string& url,
         list = curl_slist_append(list, header.c_str());
     if (list) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
 
+    const auto started = std::chrono::steady_clock::now();
     CURLcode code = curl_easy_perform(curl);
+    const long duration_ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count());
+    fill_timing(curl, response.timing);
     if (list) curl_slist_free_all(list);
     if (code != CURLE_OK) {
         // For TLS failures, name the address the console actually reached: a
@@ -148,12 +195,15 @@ HttpResponse Http::request(const char* method, const std::string& url,
         curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD_T, &downloaded);
         detail += " <errno=" + std::to_string(os_errno) + " got=" +
                   std::to_string(static_cast<long long>(downloaded)) + "B>";
-        throw std::runtime_error(std::string("HTTP request failed: ") +
-                                 curl_easy_strerror(code) + detail + " (" +
-                                 url + peer + ")");
+        std::string message = std::string("HTTP request failed: ") +
+                              curl_easy_strerror(code) + detail + " (" + url +
+                              peer + ")";
+        notify(method, url, &response, duration_ms, message.c_str());
+        throw std::runtime_error(message);
     }
 
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
+    notify(method, url, &response, duration_ms, nullptr);
     return response;
 }
 

@@ -9,6 +9,20 @@ on:
   pull_request:
 
 jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libcurl and Opus
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libopus-dev
+
+      - name: Build the PC harness
+        run: make -f Makefile.pc CXX=g++
+
+      - name: Run host tests
+        run: make -f Makefile.pc test CXX=g++
+
   switch:
     runs-on: ubuntu-latest
     steps:

@@ -56,7 +56,7 @@ bool AudioPlayer::init() {
     // check drop the whole new stream (intermittent no-audio until reconnect).
     reorder_.reset();
     inbox_.clear();
-    received_ = played_ = failed_ = lost_ = 0;
+    received_ = played_ = failed_ = lost_ = plc_ = 0;
     underruns_ = dropped_samples_ = frames_ = out_samples_ = 0;
     adj_ppm_ = 0;
     ema_ms_ = 0;
@@ -118,20 +118,23 @@ void AudioPlayer::resync() {
 void AudioPlayer::submit(uint16_t seq, const uint8_t* data, size_t size) {
     {
         std::lock_guard<std::mutex> lock(inbox_mutex_);
-        inbox_.push_back({seq, std::vector<uint8_t>(data, data + size)});
+        inbox_.push(seq, data, size);
     }
     received_.fetch_add(1, std::memory_order_relaxed);
     cv_.notify_one();
 }
 
 void AudioPlayer::thread_main() {
-    std::deque<InPacket> batch;
+    // Decode sits just under the output thread: a late decode drains the ring
+    // even when audout itself is ready. 0x20 stays above the main thread.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x20);
+    std::deque<AudioInbox::Packet> batch;
     while (!quit_.load()) {
         {
             std::unique_lock<std::mutex> lock(inbox_mutex_);
             cv_.wait_for(lock, std::chrono::milliseconds(5),
                          [this] { return quit_.load() || !inbox_.empty(); });
-            batch.swap(inbox_);
+            inbox_.swap_out(batch);
         }
         if (resync_requested_.exchange(false)) {
             // Mid-stream reconnect: every piece of per-stream state below is
@@ -158,7 +161,26 @@ void AudioPlayer::thread_main() {
         batch.clear();
 
         std::vector<uint8_t> pkt;
-        while (reorder_.pop(pkt)) {
+        uint32_t skipped = 0;
+        while (reorder_.pop(pkt, &skipped)) {
+            // Conceal packets the reorder buffer gave up on. Opus PLC keeps
+            // the decoder state continuous, so the next real packet does not
+            // click, and playback does not wait out the old 640 ms gap.
+            if (skipped > 0) {
+                int conceal = opus_packet_get_nb_samples(
+                    pkt.data(), static_cast<opus_int32>(pkt.size()),
+                    kSampleRate);
+                if (conceal <= 0 || conceal > kMaxFrameSamples) conceal = 960;
+                uint32_t gaps = skipped > 8 ? 8 : skipped;
+                for (uint32_t i = 0; i < gaps; ++i) {
+                    int concealed =
+                        opus_decode(decoder_, nullptr, 0, pcm_.data(),
+                                    conceal, 0);
+                    if (concealed <= 0) break;
+                    plc_.fetch_add(1, std::memory_order_relaxed);
+                    push_pcm(pcm_.data(), concealed * kChannels);
+                }
+            }
             int samples =
                 opus_decode(decoder_, pkt.data(),
                             static_cast<opus_int32>(pkt.size()), pcm_.data(),
@@ -364,7 +386,13 @@ AudioPlayer::Stats AudioPlayer::stats() const {
     s.played = played_.load(std::memory_order_relaxed);
     s.failed = failed_.load(std::memory_order_relaxed);
     s.lost = lost_.load(std::memory_order_relaxed);
+    s.plc = plc_.load(std::memory_order_relaxed);
     s.underruns = underruns_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(inbox_mutex_);
+        s.overflow = inbox_.overflow();
+        s.discarded = inbox_.discarded();
+    }
     s.dropped_ms = dropped_samples_.load(std::memory_order_relaxed) / kInt16PerMs;
     s.frames = frames_.load(std::memory_order_relaxed);
     s.out_samples = out_samples_.load(std::memory_order_relaxed);

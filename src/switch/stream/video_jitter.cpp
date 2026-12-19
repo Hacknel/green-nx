@@ -18,11 +18,20 @@ constexpr size_t kMaxFrames = 32;  // safety cap on buffered frames
 // widest gap they are asked to explain (the NACK logic never looks further).
 constexpr size_t kMaxPaddingSeqs = 256;
 constexpr uint16_t kMaxPaddingGap = 255;
+// A known hole may be asked for again, but not on every worker spin and not
+// forever. Three NACKs fit inside the 200 ms hold without flooding the sender.
+constexpr uint64_t kNackRetryMs = 40;
+constexpr uint8_t kMaxNacksPerSeq = 3;
+constexpr size_t kMaxMissing = 256;
 const uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
 
 bool ts_newer(uint32_t a, uint32_t b) {
     uint32_t d = a - b;
     return d != 0 && d < (1u << 31);
+}
+
+bool seq_before(uint16_t a, uint16_t b) {
+    return static_cast<int16_t>(a - b) < 0;
 }
 
 bool parse_rtp(const uint8_t* rtp, size_t len, uint16_t* seq, uint32_t* ts,
@@ -118,6 +127,7 @@ void VideoJitterBuffer::reset() {
     waiting_keyframe_ = true;
     have_next_ = false;
     padding_seqs_.clear();
+    missing_.clear();
     stats_ = {};
     have_seq_ = false;
     max_seq_ = 0;
@@ -150,7 +160,10 @@ VideoJitterBuffer::Frame* VideoJitterBuffer::find_or_create(uint32_t ts,
         if (f.timestamp == ts) return &f;
     // Reject frames older than what we've already emitted.
     if (last_ts_ && !ts_newer(ts, *last_ts_)) return nullptr;
-    if (frames_.size() >= kMaxFrames) return nullptr;  // overflow guard
+    if (frames_.size() >= kMaxFrames) {
+        stats_.overflow++;
+        return nullptr;
+    }
     Frame f;
     f.timestamp = ts;
     f.first_seen_ms = now_ms;
@@ -177,10 +190,114 @@ void VideoJitterBuffer::remember_padding(uint16_t seq) {
     if (padding_seqs_.size() > kMaxPaddingSeqs) padding_seqs_.pop_front();
 }
 
-// Assemble a complete access unit from a frame if all its packets are present
+bool VideoJitterBuffer::seq_received(uint16_t seq) const {
+    if (std::find(padding_seqs_.begin(), padding_seqs_.end(), seq) !=
+        padding_seqs_.end())
+        return true;
+    for (const Frame& frame : frames_)
+        for (const Packet& pk : frame.packets)
+            if (pk.seq == seq) return true;
+    return false;
+}
+
+void VideoJitterBuffer::forget_missing(uint16_t seq) {
+    for (auto it = missing_.begin(); it != missing_.end(); ++it) {
+        if (it->seq == seq) {
+            missing_.erase(it);
+            return;
+        }
+    }
+}
+
+void VideoJitterBuffer::note_missing(uint16_t seq, uint64_t now_ms,
+                                     const NackFn& nack, bool retry) {
+    (void)now_ms;
+    (void)nack;
+    (void)retry;
+    if (seq_received(seq)) return;
+    for (const MissingSeq& hole : missing_)
+        if (hole.seq == seq) return;
+    if (missing_.size() >= kMaxMissing) missing_.pop_front();
+    missing_.push_back({seq, 0, 0});
+}
+
+void VideoJitterBuffer::emit_nacks(uint64_t now_ms, const NackFn& nack,
+                                   bool retry) {
+    // Group consecutive missing seqs into RFC 4585 NACK packets: pid plus a
+    // 16-bit mask of the following holes. Already-received seqs are skipped.
+    std::vector<uint16_t> holes;
+    holes.reserve(missing_.size());
+    for (const MissingSeq& hole : missing_) {
+        if (seq_received(hole.seq)) continue;
+        if (hole.nacks >= kMaxNacksPerSeq) continue;
+        if (hole.nacks > 0 && now_ms - hole.last_nack_ms < kNackRetryMs)
+            continue;
+        if (!retry && hole.nacks > 0) continue;
+        holes.push_back(hole.seq);
+    }
+    std::sort(holes.begin(), holes.end(), seq_before);
+    for (size_t i = 0; i < holes.size();) {
+        uint16_t pid = holes[i];
+        uint16_t blp = 0;
+        size_t j = i + 1;
+        while (j < holes.size()) {
+            uint16_t delta = static_cast<uint16_t>(holes[j] - pid);
+            if (delta == 0 || delta > 16) break;
+            blp |= static_cast<uint16_t>(1u << (delta - 1));
+            ++j;
+        }
+        nack(pid, blp);
+        stats_.nacks++;
+        bool retried = false;
+        for (size_t k = i; k < j; ++k) {
+            for (MissingSeq& hole : missing_) {
+                if (hole.seq != holes[k]) continue;
+                if (hole.nacks > 0) retried = true;
+                hole.last_nack_ms = now_ms;
+                if (hole.nacks < 255) hole.nacks++;
+            }
+        }
+        if (retried) stats_.nack_retries++;
+        i = j;
+    }
+}
+
+void VideoJitterBuffer::nack_known_gaps(uint64_t now_ms, const NackFn& nack,
+                                        bool retry) {
+    // Only NACK sequence numbers whose loss is proven by a later packet or by
+    // a hole inside a frame we have already started. A silent tail with no
+    // newer sequence is not invented.
+    if (have_next_) {
+        uint16_t end = have_seq_ ? static_cast<uint16_t>(max_seq_ + 1) : next_seq_;
+        for (uint16_t seq = next_seq_; seq != end; ++seq) {
+            if (static_cast<uint16_t>(seq - next_seq_) > kMaxPaddingGap) break;
+            if (!seq_received(seq)) note_missing(seq, now_ms, nack, false);
+        }
+    }
+    for (const Frame& frame : frames_) {
+        if (frame.packets.size() < 2) continue;
+        uint16_t lo = frame.packets.front().seq;
+        uint16_t hi = lo;
+        for (const Packet& pk : frame.packets) {
+            if (seq_before(pk.seq, lo)) lo = pk.seq;
+            if (seq_before(hi, pk.seq)) hi = pk.seq;
+        }
+        if (static_cast<uint16_t>(hi - lo) > kMaxPaddingGap) continue;
+        for (uint16_t seq = lo; seq != static_cast<uint16_t>(hi + 1); ++seq) {
+            bool have = false;
+            for (const Packet& pk : frame.packets)
+                if (pk.seq == seq) { have = true; break; }
+            if (!have) note_missing(seq, now_ms, nack, false);
+        }
+    }
+    emit_nacks(now_ms, nack, retry);
+}
+
+// Assemble a complete access unit from a frame if all its packets are present.
 // Returns false if the frame is not yet internally complete/assemblable.
+// An expired hold never relaxes this: an incomplete AU is not returned.
 bool VideoJitterBuffer::try_assemble(Frame& f, std::vector<uint8_t>& au,
-                                     uint16_t* marker_seq, bool expired) {
+                                     uint16_t* marker_seq) {
     bool have_marker = false;
     for (const auto& pk : f.packets)
         if (pk.marker) { *marker_seq = pk.seq; have_marker = true; break; }
@@ -211,9 +328,9 @@ bool VideoJitterBuffer::try_assemble(Frame& f, std::vector<uint8_t>& au,
 
     // The gap in front of the frame: a packet lost right before its first
     // fragment would otherwise be emitted as a frame missing its first NAL
-    // unit, and the retransmit that completes it would then be discarded as
-    // old. Hold for the retransmit; once the hold expires, emit as before.
-    if (have_next_ && first->seq != next_seq_ && !expired &&
+    // unit. Hold for the retransmit. If the hold expires, drain() drops the
+    // frame instead of feeding a possibly incomplete access unit.
+    if (have_next_ && first->seq != next_seq_ &&
         !only_padding_between(next_seq_, first->seq))
         return false;
 
@@ -222,7 +339,7 @@ bool VideoJitterBuffer::try_assemble(Frame& f, std::vector<uint8_t>& au,
         depacketize(pk->payload.data(), pk->payload.size(), au);
         if (au.size() > kMaxAccessUnitBytes) return false;
     }
-    return true;
+    return !au.empty();
 }
 
 void VideoJitterBuffer::receive(const uint8_t* rtp, size_t len, uint64_t now_ms,
@@ -242,48 +359,71 @@ void VideoJitterBuffer::receive(const uint8_t* rtp, size_t len, uint64_t now_ms,
         base_seq_ = max_seq_ = seq;
         cycles_ = received_ = 0;
     }
-    received_++;
     uint16_t udelta = static_cast<uint16_t>(seq - max_seq_);
-    if (udelta != 0 && udelta < 0x8000) {  // seq is newer than max_seq_
+    const bool newer = udelta != 0 && udelta < 0x8000;
+    if (newer) {
         if (seq < max_seq_) cycles_ += 0x10000;
         uint16_t gap = static_cast<uint16_t>(udelta - 1);
         if (gap > 0 && gap <= 255) {
             uint16_t pid = static_cast<uint16_t>(max_seq_ + 1);
             while (pid != seq) {
-                uint16_t blp = 0, nx = static_cast<uint16_t>(pid + 1);
-                for (int b = 0; b < 16 && nx != seq; ++b, ++nx)
-                    blp |= static_cast<uint16_t>(1u << b);
-                nack(pid, blp);
-                stats_.nacks++;
-                pid = nx;
+                note_missing(pid, now_ms, nack, false);
+                pid = static_cast<uint16_t>(pid + 1);
             }
         }
         max_seq_ = seq;
     }
 
     if (payload_len == 0) {  // padding/empty packet: nothing to assemble
+        if (!seq_received(seq)) received_++;
         remember_padding(seq);
+        forget_missing(seq);
+        nack_known_gaps(now_ms, nack, true);
+        drain(now_ms, emit, want_keyframe);
         return;
     }
 
+    const uint32_t overflow_before = stats_.overflow;
     Frame* f = find_or_create(ts, now_ms);
-    if (!f) return;  // stale or overflow
+    if (!f) {
+        if (stats_.overflow != overflow_before) *want_keyframe = true;
+        nack_known_gaps(now_ms, nack, true);
+        return;  // stale or overflow
+    }
     for (const auto& pk : f->packets)
-        if (pk.seq == seq) return;  // duplicate/retransmit already have it
+        if (pk.seq == seq) {
+            nack_known_gaps(now_ms, nack, true);
+            drain(now_ms, emit, want_keyframe);
+            return;  // duplicate/retransmit already have it
+        }
+    received_++;
+    forget_missing(seq);
     Packet pk;
     pk.seq = seq;
     pk.marker = marker;
     pk.payload.assign(payload, payload + payload_len);
     f->packets.push_back(std::move(pk));
 
-    // --- drain: emit complete frames in timestamp order; time out the rest ---
+    nack_known_gaps(now_ms, nack, true);
+    drain(now_ms, emit, want_keyframe);
+}
+
+void VideoJitterBuffer::expire(uint64_t now_ms, const Emit& emit,
+                               const NackFn& nack, bool* want_keyframe) {
+    nack_known_gaps(now_ms, nack, true);
+    drain(now_ms, emit, want_keyframe);
+}
+
+void VideoJitterBuffer::drain(uint64_t now_ms, const Emit& emit,
+                              bool* want_keyframe) {
+    // Emit complete frames in timestamp order; time out the rest.
     std::vector<uint8_t> au;
     for (;;) {
         if (frames_.empty()) break;
         Frame& front = frames_.front();
         uint16_t marker_seq = 0;
         const bool expired = now_ms - front.first_seen_ms > kHoldMs;
-        if (try_assemble(front, au, &marker_seq, expired)) {
+        if (try_assemble(front, au, &marker_seq)) {
             last_ts_ = front.timestamp;
             next_seq_ = static_cast<uint16_t>(marker_seq + 1);
             have_next_ = true;

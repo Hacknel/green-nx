@@ -75,10 +75,12 @@ bool matches_query(const Game& game, const std::string& query_key);
 // playable list plus whatever the user is actually looking at.
 void fetch_names(Http& http, const std::vector<Game*>& games,
                  const std::string& market = "US",
-                 const std::string& language = "en-US");
+                 const std::string& language = "en-US",
+                 std::string* failures = nullptr);
 void fetch_names(Http& http, std::vector<Game>& games,
                  const std::string& market = "US",
-                 const std::string& language = "en-US");
+                 const std::string& language = "en-US",
+                 std::string* failures = nullptr);
 
 // An Xbox console linked to the account, streamable over xHome (remote play).
 struct HomeConsole {

@@ -19,7 +19,9 @@ public:
     void push(uint16_t seq, const uint8_t* data, size_t size);
     // Move the next in-sequence packet into `out` if one is ready; returns
     // false if we should wait for more. Call in a loop after each push().
-    bool pop(std::vector<uint8_t>& out);
+    // skipped, when non-null, receives how many sequence numbers were given
+    // up on immediately before this packet. The decoder conceals that gap.
+    bool pop(std::vector<uint8_t>& out, uint32_t* skipped = nullptr);
 
     // Clear all state for reuse on a fresh RTP stream. The AudioPlayer is reused
     // across streams (Engine owns it); without this the previous stream's

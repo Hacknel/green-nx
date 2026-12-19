@@ -1,7 +1,5 @@
 #pragma once
 
-#include <SDL2/SDL.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -35,11 +33,19 @@ public:
     void receive(const uint8_t* rtp, size_t len, uint64_t now_ms,
                  const Emit& emit, const NackFn& nack, bool* want_keyframe);
 
+    // Drop a frame whose retransmit never arrived, even when no newer packet
+    // has shown up to run receive(). The worker calls this while the socket
+    // is idle so a lost tail packet cannot sit past kHoldMs. Known missing
+    // sequence numbers may be NACKed again, a limited number of times.
+    void expire(uint64_t now_ms, const Emit& emit, const NackFn& nack,
+                bool* want_keyframe);
+
     bool report_stats(uint8_t* fraction_lost, uint32_t* cumulative_lost,
                       uint32_t* highest_seq_ext);
 
     struct Stats {
         uint32_t packets = 0, frames = 0, dropped = 0, nacks = 0, resyncs = 0;
+        uint32_t nack_retries = 0, overflow = 0;
         uint32_t last_frame_bytes = 0;
     };
     Stats stats() const { return stats_; }
@@ -57,12 +63,23 @@ private:
         uint64_t first_seen_ms = 0;
         std::vector<Packet> packets;
     };
+    struct MissingSeq {
+        uint16_t seq = 0;
+        uint64_t last_nack_ms = 0;
+        uint8_t nacks = 0;
+    };
 
+    void drain(uint64_t now_ms, const Emit& emit, bool* want_keyframe);
     Frame* find_or_create(uint32_t ts, uint64_t now_ms);
-    bool try_assemble(Frame& f, std::vector<uint8_t>& au, uint16_t* marker_seq,
-                      bool expired);
+    bool try_assemble(Frame& f, std::vector<uint8_t>& au, uint16_t* marker_seq);
     bool only_padding_between(uint16_t from, uint16_t to) const;
     void remember_padding(uint16_t seq);
+    bool seq_received(uint16_t seq) const;
+    void note_missing(uint16_t seq, uint64_t now_ms, const NackFn& nack,
+                      bool retry);
+    void forget_missing(uint16_t seq);
+    void nack_known_gaps(uint64_t now_ms, const NackFn& nack, bool retry);
+    void emit_nacks(uint64_t now_ms, const NackFn& nack, bool retry);
 
     std::deque<Frame> frames_;         // pending frames, ascending timestamp
     std::optional<uint32_t> last_ts_;  // timestamp of the last emitted frame
@@ -75,6 +92,7 @@ private:
     bool have_next_ = false;
     uint16_t next_seq_ = 0;
     std::deque<uint16_t> padding_seqs_;  // recently seen padding-only packets
+    std::deque<MissingSeq> missing_;     // known lost seqs still unrecovered
 
     // Global sequence tracking for NACK + receiver-report stats.
     bool have_seq_ = false;

@@ -28,6 +28,8 @@
 #include "../../vendor/json.hpp"
 #include "../core/auth.hpp"
 #include "../core/catalog.hpp"
+#include "../core/debug_report.hpp"
+#include "../core/http.hpp"
 #include "covers.hpp"
 #include "gfx.hpp"
 #include "names.hpp"
@@ -35,6 +37,13 @@
 
 #ifdef GNX_NATIVE_STREAM
 #include "stream/engine.hpp"
+#endif
+
+#ifndef GNX_VERSION
+#define GNX_VERSION "1.0.31pre2"
+#endif
+#ifndef GNX_BUILD
+#define GNX_BUILD "unknown"
 #endif
 
 using nlohmann::json;
@@ -84,7 +93,7 @@ std::string user_path(const char* leaf) {
 // Files that belong to an account rather than to the console.
 const char* const kAccountFiles[] = {"tokens.json", "games.json",
                                      "consoles.json", "favorites.json",
-                                     "history.json"};
+                                     "history.json", "regions.json"};
 
 void make_account_dir(const std::string& id) {
     mkdir((std::string(kDataDir) + "/users").c_str(), 0755);
@@ -294,6 +303,12 @@ struct Settings {
     int nexus = 0;      // Xbox guide button combo: index into kNexusLabels
     int sort = 0;       // library grid order: 0=A to Z, 1=newest release first
     int quick_launch = 0;  // library A: 0=open details, 1=play now (B: details)
+    // 0=Full keeps the current bitrate and 60 fps. 1=Balanced lowers bitrate.
+    // 2=Battery also asks for 30 fps. The codec stays H.264.
+    int stream_budget = 0;
+    // Empty uses the region Xbox marks as default. Otherwise a GSSV base URI
+    // from the last login, applied only when that offering still lists it.
+    std::string stream_region;
 };
 
 constexpr int kLanguageCount = 30;
@@ -370,6 +385,7 @@ struct App {
     // sign-in
     DeviceCode device_code;
     std::atomic<int> signin_state{0};  // 0 running, 1 ok, 2 restart, 3 error
+    bool signin_code_expired = false;  // previous device code timed out
     std::string signin_error;
     std::thread worker;
     std::atomic<bool> abort_http{false};  // exit: unblock worker HTTP calls
@@ -399,6 +415,7 @@ struct App {
     int detail_index = -1;   // games[] index shown in Scene::Detail
     int detail_cursor = 0;   // 0 = Play, 1 = favorite, 2 = Play on... (if any)
     std::vector<HomeConsole> consoles;  // linked Xboxes; empty = hide feature
+    std::vector<ServerRegion> regions;  // cloud regions from the last login
     bool launching_home = false;        // what the current stream targets
     int console_cursor = 0;             // selected console (list + launches)
     int pick_cursor = 0;                // SourcePicker: 0 xCloud, 1 your Xbox
@@ -409,10 +426,12 @@ struct App {
 #ifdef GNX_NATIVE_STREAM
     std::unique_ptr<stream::Engine> engine;
     Uint32 stream_hint_until = 0;
+    Uint64 stream_started = 0;
     bool hud_combo_latch = false;  // ZL+ZR+- held: toggle HUD once per press
     bool revive_combo_latch = false;  // ZL+ZR+up held: one recovery per press
     bool deko_active = false;  // deko3d owns the display (SDL suspended)
     Uint32 last_input_ms = 0;  // input pacing during deko3d streaming
+    uint32_t last_stream_buttons = 0;  // send a button edge before the 8 ms tick
 #ifdef __SWITCH__
     SwitchRumble rumble;  // server vibration reports -> HD rumble
 #endif
@@ -446,6 +465,8 @@ Settings load_settings() {
     settings.nexus = std::clamp(data.value("nexus", 0), 0, kNexusModes - 1);
     settings.sort = std::clamp(data.value("sort", 0), 0, 1);
     settings.quick_launch = std::clamp(data.value("quick_launch", 0), 0, 1);
+    settings.stream_budget = std::clamp(data.value("stream_budget", 0), 0, 2);
+    settings.stream_region = data.value("stream_region", "");
     return settings;
 }
 
@@ -464,7 +485,67 @@ void save_settings(const Settings& settings) {
                 {"deadzone", settings.deadzone},
                 {"nexus", settings.nexus},
                 {"sort", settings.sort},
-                {"quick_launch", settings.quick_launch}}.dump(2);
+                {"quick_launch", settings.quick_launch},
+                {"stream_budget", settings.stream_budget},
+                {"stream_region", settings.stream_region}}.dump(2);
+}
+
+std::vector<ServerRegion> load_regions() {
+    std::vector<ServerRegion> regions;
+    std::ifstream in(user_path("regions.json"));
+    if (!in) return regions;
+    json data = json::parse(in, nullptr, false);
+    if (!data.is_array()) return regions;
+    for (const json& item : data) {
+        ServerRegion region;
+        region.name = item.value("name", "");
+        region.base_uri = item.value("base_uri", "");
+        region.is_default = item.value("is_default", false);
+        if (!region.base_uri.empty()) regions.push_back(std::move(region));
+    }
+    return regions;
+}
+
+void save_regions(const std::vector<ServerRegion>& regions) {
+    json data = json::array();
+    for (const ServerRegion& region : regions) {
+        data.push_back({{"name", region.name},
+                        {"base_uri", region.base_uri},
+                        {"is_default", region.is_default}});
+    }
+    std::ofstream out(user_path("regions.json"), std::ios::trunc);
+    out << data.dump(2);
+}
+
+void append_library_log(const std::string& line) {
+    if (line.empty()) return;
+    const std::string path = data_path("library-log.txt");
+    if (FILE* existing = std::fopen(path.c_str(), "r")) {
+        std::fseek(existing, 0, SEEK_END);
+        long size = std::ftell(existing);
+        std::fclose(existing);
+        // Keep one previous file. 256 KiB is enough for recent failures and
+        // stops an append-only log from growing without bound on the SD card.
+        if (size > 256 * 1024) {
+            std::remove(data_path("library-log-prev.txt").c_str());
+            std::rename(path.c_str(), data_path("library-log-prev.txt").c_str());
+        }
+    }
+    if (FILE* f = std::fopen(path.c_str(), "a")) {
+        std::fprintf(f, "%s\n", line.c_str());
+        std::fclose(f);
+    }
+}
+
+struct App;
+
+std::string stream_region_label(const App& app) {
+    if (app.settings.stream_region.empty()) return "Automatic";
+    for (const ServerRegion& region : app.regions) {
+        if (region.base_uri == app.settings.stream_region)
+            return region.name.empty() ? region.base_uri : region.name;
+    }
+    return "Automatic";
 }
 
 // Streamed console's system language (BCP-47). Games without an in-game
@@ -635,13 +716,17 @@ void push_history(App& app, const std::string& id) {
 
 // ---- background work ------------------------------------------------------
 
-void start_signin(App& app) {
+void start_signin(App& app, bool code_expired = false) {
+    app.signin_code_expired = code_expired;
     app.signin_state = 0;
+    debug_report_event("auth", "sign-in start");
     app.worker = std::thread([&app] {
         try {
             app.device_code = app.auth->request_device_code();
         } catch (const std::exception& error) {
-            app.signin_error = error.what();
+            app.signin_error = sanitize_diagnostic(error.what());
+            debug_report_event("auth", std::string("sign-in failed: ") +
+                                           app.signin_error);
             app.signin_state = 3;
             return;
         }
@@ -661,7 +746,9 @@ void start_signin(App& app) {
                     case PollResult::Pending:    break;
                 }
             } catch (const std::exception& error) {
-                app.signin_error = error.what();
+                app.signin_error = sanitize_diagnostic(error.what());
+                debug_report_event("auth", std::string("sign-in poll failed: ") +
+                                               app.signin_error);
                 app.signin_state = 3;
                 return;
             }
@@ -682,6 +769,7 @@ void start_library_load(App& app, bool force_refresh) {
                 if (!cached.empty()) {
                     app.games = std::move(cached);
                     app.consoles = load_consoles_cache();
+                    app.regions = load_regions();
                     app.load_state = 1;
                     return;
                 }
@@ -690,6 +778,11 @@ void start_library_load(App& app, bool force_refresh) {
             StreamingCredentials credentials =
                 app.auth->fetch_streaming_credentials();
             app.cloud_error = credentials.cloud_error;
+            app.regions = credentials.cloud.regions;
+            save_regions(app.regions);
+            if (!credentials.cloud_f2p && !credentials.cloud_f2p_error.empty())
+                append_library_log("xgpuwebf2p login: " +
+                                   credentials.cloud_f2p_error);
             app.status = "Loading your library...";
             Http http;
             // Linked consoles for xHome remote play. Non-fatal: no consoles
@@ -732,20 +825,28 @@ void start_library_load(App& app, bool force_refresh) {
                     try {
                         merge_ad_supported(
                             games, fetch_catalog(http, *credentials.cloud_f2p));
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& error) {
                         // Leave the cloud catalog as it is.
+                        append_library_log(std::string("ad catalog merge: ") +
+                                           error.what());
                     }
                 }
             }
             std::vector<Game*> playable;
             for (Game& game : games)
                 if (game.playable()) playable.push_back(&game);
-            app.status = "Resolving names and covers (" +
-                         std::to_string(playable.size()) + " of " +
-                         std::to_string(games.size()) + " titles)...";
+            // N is the playable library. M is the whole catalog, kept so
+            // search can answer for titles this account cannot launch yet.
+            app.status = "Loading names for " +
+                         std::to_string(playable.size()) +
+                         " playable titles. Search covers all " +
+                         std::to_string(games.size()) + ".";
             // Only the playable ones: the full catalog would be ~130 MB of
             // store metadata. The rest resolve lazily as search surfaces them.
-            fetch_names(http, playable);
+            std::string name_failures;
+            fetch_names(http, playable, "US", "en-US", &name_failures);
+            if (!name_failures.empty())
+                append_library_log("store names:\n" + name_failures);
             // Playable first, alphabetically -- that block is the library
             // grid. Catalog-only titles follow, ordered by id, and are only
             // ever reached through search.
@@ -810,6 +911,7 @@ void switch_account(App& app, const std::string& id) {
     app.games.clear();
     app.visible.clear();
     app.consoles.clear();
+    app.regions = load_regions();
     if (app.names) app.names->reset();  // lookups belong to the old account
     app.favorites = load_id_list("favorites.json");
     app.history = load_id_list("history.json");
@@ -911,7 +1013,7 @@ std::string keyboard_input(const std::string& initial) {
     char buffer[256] = {};
     if (R_FAILED(swkbdCreate(&keyboard, 0))) return initial;
     swkbdConfigMakePresetDefault(&keyboard);
-    swkbdConfigSetGuideText(&keyboard, "Search your library");
+    swkbdConfigSetGuideText(&keyboard, "Search the xCloud catalog");
     swkbdConfigSetInitialText(&keyboard, initial.c_str());
     Result rc = swkbdShow(&keyboard, buffer, sizeof(buffer));
     swkbdClose(&keyboard);
@@ -990,6 +1092,8 @@ void draw_header(App& app) {
                           gfx::kText);
     app.gfx.text("green-nx", logo.x + 64, logo.y + 4, gfx::FontSize::Note,
                  gfx::kText);
+    app.gfx.text("Hacknel Fork", logo.x + 64, logo.y + 26, gfx::FontSize::Small,
+                 gfx::kTextDim);
 }
 
 // Fallback cover: per-title dark hue + big translucent initials, so a grid
@@ -1041,9 +1145,15 @@ void draw_splash(App& app) {
     if (elapsed > 300) {
         app.gfx.text("green-nx", x0 + 156, 408, gfx::FontSize::Huge,
                      gfx::kText);
+        app.gfx.text_centered("Hacknel Fork  ·  v" GNX_VERSION "  ·  " GNX_BUILD,
+                              gfx::kWidth / 2, 500, gfx::FontSize::Small,
+                              gfx::kTextDim);
         app.gfx.text_centered("Xbox Cloud Gaming for Nintendo Switch",
                               gfx::kWidth / 2, 548, gfx::FontSize::Note,
                               gfx::kTextDim);
+        app.gfx.text_centered("Maintained by @Hacknel  ·  Original project by @rmrf404",
+                              gfx::kWidth / 2, 590, gfx::FontSize::Small,
+                              gfx::kFaint);
     }
     // The bar IS the boot indicator: no spinner (card 1b).
     SDL_Rect track = {gfx::kWidth / 2 - 180, 648, 360, 6};
@@ -1153,8 +1263,11 @@ void draw_signin(App& app) {
 
     // Below the QR caption, not beside it: at 1080p the two would touch.
     app.gfx.spinner(gfx::kWidth / 2 - 140, 798, SDL_GetTicks());
-    app.gfx.text("Waiting for you to sign in…", gfx::kWidth / 2 - 90, 790,
-                 gfx::FontSize::Small, gfx::kTextDim);
+    app.gfx.text(app.signin_code_expired
+                     ? "Code expired. Use the new code…"
+                     : "Waiting for you to sign in…",
+                 gfx::kWidth / 2 - 90, 790, gfx::FontSize::Small,
+                 app.signin_code_expired ? gfx::kWarn : gfx::kTextDim);
     draw_hints(app, {{"ZL", "Settings · region bypass"}, {"B", "Exit"}});
 }
 
@@ -1173,6 +1286,7 @@ const char* kTabNames[kTabCount] = {"All games", "Favorites", "History",
                                     "Consoles"};
 
 const char* kQualityLabels[3] = {"720p", "1080p", "1080p high bitrate"};
+const char* kBudgetLabels[3] = {"Full", "Balanced", "Battery"};
 const char* kSortLabels[2] = {"A to Z", "Newest release"};
 const char* kQuickLaunchLabels[2] = {"Open details", "Play now"};
 const char* kMappingLabels[2] = {"Positional (Switch A = Xbox B)",
@@ -1214,7 +1328,15 @@ void launch_stream(App& app, bool home) {
     app.engine->set_pacing(app.settings.smooth ? stream::VideoPacing::Smooth
                                                : stream::VideoPacing::Steady);
     app.engine->set_sharpness(app.settings.sharpness);
+    app.engine->set_stream_budget(app.settings.stream_budget);
+    app.engine->set_preferred_region(app.settings.stream_region);
     app.engine->set_debug_hud(app.settings.debug_hud != 0);
+    int account_index = 0;
+    for (int i = 0; i < static_cast<int>(g_accounts.size()); ++i)
+        if (g_accounts[i].id == g_active_account) account_index = i;
+    app.engine->set_account_index(account_index);
+    app.engine->set_region_bypass(app.settings.region != 0);
+    app.stream_started = SDL_GetTicks64();
     if (app.launching_home)
         app.engine->start_home(selected_console(app).server_id, tier, locale);
     else
@@ -1515,6 +1637,11 @@ void draw_library(App& app) {
         else if (app.tab == LibraryTab::History)
             draw_empty_state(app, "…", gfx::kTextDim, "Nothing played yet",
                              "Games you launch appear here", nullptr, "");
+        else if (!app.cloud_error.empty() && app.settings.region != 0)
+            draw_empty_state(app, "", gfx::kWarn,
+                             "Xbox Cloud Gaming isn't available here",
+                             "Region bypass is on · press", "ZL",
+                             "to try another region, then ZR");
         else if (!app.cloud_error.empty())
             draw_empty_state(app, "", gfx::kWarn,
                              "Xbox Cloud Gaming isn't available here",
@@ -1551,9 +1678,10 @@ void draw_library(App& app) {
         draw_card(app, app.games[app.visible[app.cursor]], card, true);
     }
 
-    draw_hints(app, {{"A", "Details", true},
+    draw_hints(app, {{"A", app.settings.quick_launch == 1 ? "Play" : "Details",
+                      true},
                      {"X", "Favorite"},
-                     {"Y", "Search"},
+                     {"Y", "Search all"},
                      {"ZR", "Refresh"},
                      {"ZL", "Settings"},
                      {"+", "Exit"}});
@@ -1792,6 +1920,8 @@ void draw_settings(App& app) {
         {"Sharpness", kSharpnessLabels[app.settings.sharpness]},
         {"Stick deadzone", kDeadzoneLabels[app.settings.deadzone]},
         {"Xbox button", kNexusLabels[app.settings.nexus]},
+        {"Stream budget", kBudgetLabels[app.settings.stream_budget]},
+        {"Streaming region", stream_region_label(app)},
     };
     if (!app.consoles.empty())
         rows.push_back({"Preferred source",
@@ -1887,8 +2017,16 @@ void draw_settings(App& app) {
         line2 = "date. That is not when it joined Game Pass.";
     } else if (app.settings_cursor == accounts_row - 3) {
         line1 = "On-screen overlay with live stream stats (resolution, FPS,";
-        line2 = "bitrate, loss). Toggle in-game by holding ZL + ZR + −.";
+        line2 = "bitrate, loss, codec, audio underruns). ZL + ZR + − toggles it.";
     } else switch (app.settings_cursor) {
+        case 10:
+            line1 = "Full keeps today's bitrate and 60 fps. Balanced lowers";
+            line2 = "bitrate. Battery also asks for 30 fps. Video stays H.264.";
+            break;
+        case 11:
+            line1 = "Automatic uses the region Xbox marks as default. Another";
+            line2 = "choice applies on the next stream, if that login offers it.";
+            break;
         case 5:
             line1 = "Output volume for streamed audio — raise it if the stream";
             line2 = "sounds quiet even with the console at full volume.";
@@ -1909,7 +2047,7 @@ void draw_settings(App& app) {
             line1 = "Which combo presses the Xbox guide button. L3 + R3";
             line2 = "conflicts with games that use both stick clicks.";
             break;
-        case 10:
+        case 12:
             line1 = "Where Play launches games: xCloud (cloud servers) or";
             line2 = "remote play from your own console over your network.";
             break;
@@ -1947,10 +2085,16 @@ void draw_settings(App& app) {
     app.gfx.text(line2, note.x + 64, note.y + 60, gfx::FontSize::Note,
                  gfx::kTextDim);
 
-    if (!app.last_exit_step.empty())
+    app.gfx.text("Debug report: sdmc:/switch/green-nx/debug-report.txt",
+                 kMargin, kFooterY - 58, gfx::FontSize::Small, gfx::kFaint);
+    app.gfx.text("Fork maintained by @Hacknel · Original project by @rmrf404 · v" GNX_VERSION " · " GNX_BUILD,
+                 kMargin, kFooterY - 36, gfx::FontSize::Small, gfx::kFaint);
+    if (debug_report_write_failed())
+        app.gfx.text("Debug report could not be written to the SD card",
+                     kMargin, kFooterY - 80, gfx::FontSize::Small, gfx::kWarn);
+    else if (!app.last_exit_step.empty())
         app.gfx.text("debug · last exit reached: " + app.last_exit_step,
-                     kMargin, kFooterY - 36, gfx::FontSize::Small,
-                     gfx::kFaint);
+                     kMargin, kFooterY - 80, gfx::FontSize::Small, gfx::kFaint);
     if (app.settings_cursor == signout_row)
         draw_hints(app, {{"A", app.signout_armed ? "Confirm sign out"
                                                  : "Sign out", true},
@@ -2086,6 +2230,9 @@ std::string friendly_error(const std::string& raw) {
         return "Couldn't reach Microsoft sign-in (DNS). Check your connection; "
                "on a shared PC or phone hotspot, set a manual DNS such as "
                "1.1.1.1 on the console.";
+    if (has("ssl") || has("certificate"))
+        return "Secure connection to Microsoft failed. Check the console date "
+               "and time, DNS, and Atmosphère hosts files, then retry.";
     if (has("timed out") || has("timeout"))
         return "The connection timed out. Check your network and try again.";
     if (has("connection refused") || has("connect to host") ||
@@ -2094,7 +2241,11 @@ std::string friendly_error(const std::string& raw) {
     if (has("agentcommanderror"))
         return "Your console didn't accept the session. Make sure it's on (or "
                "in Instant-on) and try again.";
-    if (has("401") || has("403") || has("unauthorized") || has("token"))
+    if (has("devicetypenotallowed"))
+        return "This game refused the device type green-nx presents. Try "
+               "another quality tier, or play it on a supported device.";
+    if (has("401") || has("403") || has("unauthorized") ||
+        has("token refresh") || has("refresh token") || has("not signed in"))
         return "Sign-in expired or was rejected. Try signing in again.";
     return raw;
 }
@@ -2172,8 +2323,9 @@ int draw_error_card(App& app, const SDL_Rect& card, const char* title,
     if (show_log_path) {
         SDL_Rect log = {card.x + 48, y, card.w - 96, 56};
         app.gfx.fill(log, gfx::kSurface);
-        app.gfx.text("log: /switch/green-nx/stream-log.txt", log.x + 24,
-                     log.y + 12, gfx::FontSize::Small, gfx::kTextDim);
+        app.gfx.text("Debug report: sdmc:/switch/green-nx/debug-report.txt",
+                     log.x + 24, log.y + 12, gfx::FontSize::Small,
+                     gfx::kTextDim);
         y += 76;
     }
     return y;
@@ -2206,8 +2358,12 @@ void draw_stream(App& app, SDL_Joystick* joystick) {
 
     if (state == stream::EngineState::Failed) {
         SDL_Rect card = {460, 250, 1000, 460};
-        draw_error_card(app, card, "Stream failed",
-                        app.engine->error(),
+        std::string message = app.engine->error();
+        if (app.launching_home &&
+            message.find("WebRTC connection failed") != std::string::npos)
+            message = "Remote play could not open a live connection. The "
+                      "Switch and the Xbox need to be on the same network.";
+        draw_error_card(app, card, "Stream failed", message,
                         app.launch_game.name.empty() ? app.launch_game.title_id
                                                      : app.launch_game.name,
                         true);
@@ -2263,8 +2419,14 @@ void draw_stream(App& app, SDL_Joystick* joystick) {
                                      : app.launch_game.name;
     app.gfx.text_centered(label, gfx::kWidth / 2, 584, gfx::FontSize::Title,
                           gfx::kText);
-    app.gfx.text_centered(app.engine->status(), gfx::kWidth / 2, 664,
-                          gfx::FontSize::Note, gfx::kTextDim);
+    std::string status = app.engine->status();
+    if (app.stream_started) {
+        unsigned elapsed = static_cast<unsigned>(
+            (SDL_GetTicks64() - app.stream_started) / 1000);
+        status += " · " + std::to_string(elapsed) + "s";
+    }
+    app.gfx.text_centered(status, gfx::kWidth / 2, 664, gfx::FontSize::Note,
+                          gfx::kTextDim);
 
     int phase = stream_phase(app.engine->status());
     SDL_Rect track = {gfx::kWidth / 2 - 280, 736, 560, 6};
@@ -2336,9 +2498,14 @@ void draw_fatal(App& app) {
         app.gfx.fill(tip, gfx::kSurface);
         app.gfx.frame(tip, gfx::kWarn, 2);
         app.gfx.fill({tip.x + 28, tip.y + 28, 8, 94}, gfx::kWarn);
-        app.gfx.text("Xbox Cloud Gaming may be unavailable in your region.",
+        const bool bypass_on = app.settings.region != 0;
+        app.gfx.text(bypass_on
+                         ? "Region bypass is already on, and cloud gaming is still unavailable."
+                         : "Xbox Cloud Gaming may be unavailable in your region.",
                      tip.x + 64, tip.y + 22, gfx::FontSize::Note, gfx::kText);
-        app.gfx.text("Press ZL for Settings, turn on Region bypass, then X.",
+        app.gfx.text(bypass_on
+                         ? "Press ZL for Settings, try another region, then X."
+                         : "Press ZL for Settings, turn on Region bypass, then X.",
                      tip.x + 64, tip.y + 74, gfx::FontSize::Note,
                      gfx::kTextDim);
     }
@@ -2597,9 +2764,41 @@ int main(int argc, char** argv) {
     romfsInit();  // shaders
 #endif
     mkdir(kDataDir, 0755);
+    debug_report_begin(std::string(kDataDir) + "/debug-report.txt",
+                       std::string(kDataDir) + "/debug-report-prev.txt");
+    Http::set_observer(&debug_report_http);
+    debug_report_event("app", std::string("green-nx start version=v") +
+                                  GNX_VERSION + " build=" + GNX_BUILD +
+                                  " fork=Hacknel upstream=rmrf404");
+#ifdef __SWITCH__
+    debug_report_event(
+        "app",
+        std::string("applet=") + std::to_string(static_cast<int>(appletGetAppletType())) +
+            (appletGetOperationMode() == AppletOperationMode_Console
+                 ? " mode=docked"
+                 : " mode=handheld"));
+    if (R_SUCCEEDED(psmInitialize())) {
+        u32 battery = 0;
+        if (R_SUCCEEDED(psmGetBatteryChargePercentage(&battery)))
+            debug_report_event("app", "battery_pct=" + std::to_string(battery));
+    }
+#endif
 
     App app;
     if (!app.gfx.init()) return 1;
+#ifdef __SWITCH__
+    // Hardware decode needs the application-class memory pool. Library and
+    // overlay applets do not have it. Title takeover reports Application.
+    const AppletType applet = appletGetAppletType();
+    if (applet != AppletType_Application &&
+        applet != AppletType_SystemApplication) {
+        debug_report_event("app", "title mode required, hardware decode unavailable");
+        app.fatal =
+            "Hardware video decoding needs title mode. Start green-nx by "
+            "holding R while opening an installed game.";
+        app.scene = Scene::Fatal;
+    }
+#endif
     app.ui_sound.init();  // menu navigation ticks (best-effort; ignored on fail)
     SDL_Joystick* joystick = SDL_JoystickOpen(0);
     app.covers = std::make_unique<Covers>(app.gfx, data_path("covers"));
@@ -2608,6 +2807,7 @@ int main(int argc, char** argv) {
     app.auth = std::make_unique<XboxAuth>(user_path("tokens.json"));
     app.auth->set_abort_flag(&app.abort_http);
     app.settings = load_settings();
+    app.regions = load_regions();
     app.favorites = load_id_list("favorites.json");
     app.history = load_id_list("history.json");
     {
@@ -2671,7 +2871,9 @@ int main(int argc, char** argv) {
 
         switch (app.scene) {
             case Scene::Splash:
-                if (SDL_GetTicks() - app.scene_started > 1200) {
+                if (!app.fatal.empty()) {
+                    app.scene = Scene::Fatal;
+                } else if (SDL_GetTicks() - app.scene_started > 1200) {
                     if (app.auth->has_saved_login()) {
                         app.scene = Scene::LoadingLibrary;
                         start_library_load(app, false);
@@ -2713,7 +2915,7 @@ int main(int argc, char** argv) {
                     start_library_load(app, false);
                 } else if (app.signin_state == 2) {
                     join_worker(app);
-                    start_signin(app);
+                    start_signin(app, true);
                 } else if (app.signin_state == 3) {
                     join_worker(app);
                     app.fatal = app.signin_error;
@@ -2938,10 +3140,10 @@ int main(int argc, char** argv) {
 
             case Scene::Settings: {
                 // Row order: quality, mapping, vibration, region, language,
-                // volume, pacing, sharpness, deadzone, Xbox button, [source
-                // when a console is linked], Debug HUD, library order,
-                // library A button, accounts, sign out.
-                int hud_row = app.consoles.empty() ? 10 : 11;
+                // volume, pacing, sharpness, deadzone, Xbox button, stream
+                // budget, streaming region, [source when a console is linked],
+                // Debug HUD, library order, library A button, accounts, sign out.
+                int hud_row = app.consoles.empty() ? 12 : 13;
                 int sort_row = hud_row + 1;
                 int quick_row = hud_row + 2;
                 int accounts_row = hud_row + 3;
@@ -3023,10 +3225,26 @@ int main(int argc, char** argv) {
                         app.settings.nexus =
                             (app.settings.nexus + direction + kNexusModes) %
                             kNexusModes;
+                    else if (app.settings_cursor == 10)
+                        app.settings.stream_budget =
+                            (app.settings.stream_budget + direction + 3) % 3;
+                    else if (app.settings_cursor == 11) {
+                        int count = 1 + static_cast<int>(app.regions.size());
+                        int index = 0;
+                        for (int i = 0; i < static_cast<int>(app.regions.size());
+                             ++i) {
+                            if (app.regions[i].base_uri ==
+                                app.settings.stream_region)
+                                index = i + 1;
+                        }
+                        index = (index + direction + count) % count;
+                        app.settings.stream_region =
+                            index == 0 ? "" : app.regions[index - 1].base_uri;
+                    }
                     // "Preferred source" only exists with a linked console;
                     // Debug HUD sits right after it either way. Accounts and
                     // Sign out are A-rows, handled above.
-                    else if (!app.consoles.empty() && app.settings_cursor == 10)
+                    else if (!app.consoles.empty() && app.settings_cursor == 12)
                         app.settings.source =
                             (app.settings.source + direction + 3) % 3;
                     else if (app.settings_cursor == hud_row)
@@ -3227,13 +3445,31 @@ int main(int argc, char** argv) {
             // rate; sending a gamepad packet every spin floods the SCTP input
             // channel ("sctp sendv error 11").
             Uint32 now = SDL_GetTicks();
-            if (now - app.last_input_ms >= 8) {
-                app.engine->send_gamepad(
-                    read_gamepad(joystick, app.settings.mapping,
-                        kDeadzoneValues[app.settings.deadzone],
-                        app.settings.nexus));
+            xcloud::GamepadFrame pad = read_gamepad(
+                joystick, app.settings.mapping,
+                kDeadzoneValues[app.settings.deadzone], app.settings.nexus);
+            uint32_t buttons =
+                (pad.nexus ? 1u << 0 : 0) | (pad.menu ? 1u << 1 : 0) |
+                (pad.view ? 1u << 2 : 0) | (pad.a ? 1u << 3 : 0) |
+                (pad.b ? 1u << 4 : 0) | (pad.x ? 1u << 5 : 0) |
+                (pad.y ? 1u << 6 : 0) | (pad.dpad_up ? 1u << 7 : 0) |
+                (pad.dpad_down ? 1u << 8 : 0) | (pad.dpad_left ? 1u << 9 : 0) |
+                (pad.dpad_right ? 1u << 10 : 0) |
+                (pad.left_shoulder ? 1u << 11 : 0) |
+                (pad.right_shoulder ? 1u << 12 : 0) |
+                (pad.left_thumb ? 1u << 13 : 0) |
+                (pad.right_thumb ? 1u << 14 : 0) |
+                (pad.left_trigger > 0.0f ? 1u << 15 : 0) |
+                (pad.right_trigger > 0.0f ? 1u << 16 : 0);
+            // Sticks stay on the 8 ms cadence so a noisy stick cannot flood
+            // the reliable input channel. A button or trigger edge goes out
+            // on the next loop spin, which is about 1 ms.
+            if (buttons != app.last_stream_buttons ||
+                now - app.last_input_ms >= 8) {
+                app.engine->send_gamepad(pad);
                 apply_rumble(app);
                 app.last_input_ms = now;
+                app.last_stream_buttons = buttons;
             }
             SDL_Delay(1);  // yield between spins; present cadence is timer-driven
             continue;      // deko3d owns the frame; no SDL pass this iteration
@@ -3307,6 +3543,8 @@ int main(int argc, char** argv) {
     app.auth.reset();
     Http::global_cleanup();
     breadcrumb("network released");
+    debug_report_event("app", "clean shutdown");
+    debug_report_close();
     app.gfx.shutdown();
     breadcrumb("gfx shut down");
 #ifdef __SWITCH__

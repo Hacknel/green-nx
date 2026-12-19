@@ -1,5 +1,9 @@
 #include "engine.hpp"
 
+#include "../../core/debug_report.hpp"
+#include "../../core/sdp_redact.hpp"
+#include "../../core/stream_profile.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -12,6 +16,10 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
 }
+
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 extern "C" void gnx_peer_log_set(void (*cb)(const char* line));
 
@@ -58,13 +66,9 @@ struct TierProfile {
     int width, height, bitrate_kbps, fps;
 };
 
-TierProfile tier_profile(QualityTier tier) {
-    switch (tier) {
-        case QualityTier::P720: return {1280, 720, 10000, 60};
-        case QualityTier::P1080: return {1920, 1080, 20000, 60};
-        case QualityTier::P1080HQ: return {1920, 1080, 30000, 60};
-    }
-    return {1920, 1080, 20000, 60};
+TierProfile tier_profile(QualityTier tier, int budget) {
+    StreamProfile asked = stream_profile(tier, budget);
+    return {asked.width, asked.height, asked.bitrate_kbps, asked.fps};
 }
 
 // Extract "candidate:..." lines from a local SDP for the /ice POST.
@@ -124,6 +128,66 @@ void Engine::log(const std::string& line) {
                  line.c_str());
 }
 
+void Engine::note_present(uint32_t present_ms) {
+    last_present_ms_.store(present_ms, std::memory_order_relaxed);
+    presented_frames_.fetch_add(1, std::memory_order_relaxed);
+    if (!first_presented_.exchange(true)) {
+        debug_report_event(
+            "webrtc",
+            "first frame presented startup_ms=" +
+                std::to_string(SDL_GetTicks64() - stream_epoch_));
+    }
+}
+
+void Engine::sample_metrics(float mbps, float loss_pct) {
+    auto video = jitter_.stats();
+    auto audio = audio_.stats();
+    size_t queue = 0;
+    {
+        std::lock_guard<std::mutex> lock(video_mutex_);
+        queue = video_queue_.size();
+    }
+    std::string line =
+        "video packets=" + std::to_string(video.packets) +
+        " frames=" + std::to_string(video.frames) +
+        " decoded=" + std::to_string(decoded_frames_.load()) +
+        " presented=" + std::to_string(presented_frames_.load()) +
+        " dropped=" + std::to_string(video.dropped) +
+        " nacks=" + std::to_string(video.nacks) +
+        " pli=" + std::to_string(pli_sent_.load()) +
+        " idr_waits=" + std::to_string(video.resyncs) +
+        " queue=" + std::to_string(queue) +
+        " decode_ms=" + std::to_string(last_decode_ms_.load()) +
+        " present_ms=" + std::to_string(last_present_ms_.load()) +
+        " nvdec_errors=" + std::to_string(decode_errors_.load()) +
+        " mbps=" + std::to_string(mbps) +
+        " loss_pct=" + std::to_string(loss_pct) +
+        " audio rx=" + std::to_string(audio.received) +
+        " lost=" + std::to_string(audio.lost) +
+        " plc=" + std::to_string(audio.plc) +
+        " discarded=" + std::to_string(audio.discarded) +
+        " overflow=" + std::to_string(audio.overflow) +
+        " underruns=" + std::to_string(audio.underruns) +
+        " buffer_ms=" + std::to_string(audio.queue_ms);
+#ifdef __SWITCH__
+    u64 used = 0, total = 0;
+    if (R_SUCCEEDED(svcGetInfo(&used, InfoType_UsedMemorySize,
+                               CUR_PROCESS_HANDLE, 0))) {
+        if (used > peak_used_memory_) peak_used_memory_ = used;
+        line += " mem_used=" + std::to_string(used);
+    }
+    if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize,
+                               CUR_PROCESS_HANDLE, 0)))
+        line += " mem_total=" + std::to_string(total);
+    if (peak_used_memory_)
+        line += " mem_peak=" + std::to_string(peak_used_memory_);
+    line += appletGetOperationMode() == AppletOperationMode_Console
+                ? " mode=docked"
+                : " mode=handheld";
+#endif
+    debug_report_sample(line);
+}
+
 void Engine::start(const std::string& title_id, QualityTier tier,
                    const std::string& locale, bool ad_supported) {
     home_server_id_.clear();
@@ -173,6 +237,32 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
     log("green-nx v" GNX_VERSION " | stream start: " + title_id + " | tier " +
         tier_name +
         (pacing_ == VideoPacing::Smooth ? " | pacing smooth" : ""));
+    connect_started_ = SDL_GetTicks64();
+    first_video_rtp_ = false;
+    first_audio_rtp_ = false;
+    first_decoded_ = false;
+    first_presented_ = false;
+    decoded_frames_ = 0;
+    presented_frames_ = 0;
+    decode_errors_ = 0;
+    StreamProfile asked = stream_profile(tier, stream_budget_);
+    debug_report_event(
+        "session",
+        std::string("stream preparation start title=") + title_id +
+            " account_index=" + std::to_string(account_index_) +
+            " region=" +
+            (preferred_region_.empty() ? "Automatic" : "selected") +
+            " bypass=" + (region_bypass_ ? "on" : "off") +
+            " tier=" + tier_name +
+            " fps=" + std::to_string(asked.fps) +
+            " bitrate_kbps=" + std::to_string(asked.bitrate_kbps) +
+            " budget=" + std::to_string(stream_budget_) + " codec=H.264" +
+            " offer=" +
+            (home_server_id_.empty()
+                 ? (tier == QualityTier::P720
+                        ? "android"
+                        : tier == QualityTier::P1080 ? "windows" : "tizen")
+                 : "android"));
     quit_ = false;
     got_frame_ = false;
     channels_open_ = false;
@@ -204,8 +294,25 @@ void Engine::start_common(const std::string& title_id, QualityTier tier,
     jitter_.reset();
     next_present_counter_ = 0;  // first frame presents immediately, then paced
     state_ = EngineState::StartingSession;
-    video_.init(renderer_);
-    audio_.init();
+    if (!video_.init(renderer_)) {
+        video_.shutdown();
+        fail("Video decoder failed to start");
+        return;
+    }
+#ifdef __SWITCH__
+    if (!video_.hardware()) {
+        video_.shutdown();
+        fail("Hardware video decoding is unavailable. Start green-nx in title "
+             "mode: hold R while opening an installed game.");
+        return;
+    }
+#endif
+    if (!audio_.init()) {
+        video_.shutdown();
+        audio_.shutdown();
+        fail("Audio output failed to start");
+        return;
+    }
     audio_.set_gain(audio_gain_);
 #ifdef __SWITCH__
     shared_frame_ = av_frame_alloc();
@@ -304,7 +411,9 @@ void Engine::end_session() {
 }
 
 void Engine::fail(const std::string& error) {
-    log("FAIL: " + error);
+    std::string safe = sanitize_diagnostic(error);
+    log("FAIL: " + safe);
+    debug_report_event("session", "failed: " + safe);
     {
         // The log is fully buffered (setvbuf in start_common); a failure is
         // exactly when it must survive on the card, and the stream is dead
@@ -314,7 +423,7 @@ void Engine::fail(const std::string& error) {
     }
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
-        error_ = error;
+        error_ = safe;
     }
     state_ = EngineState::Failed;
 }
@@ -328,15 +437,20 @@ void Engine::on_video(uint8_t* data, size_t size, void* user) {
     auto* self = static_cast<Engine*>(user);
     self->last_media_ticks_.store(SDL_GetTicks64(), std::memory_order_relaxed);
     self->video_bytes_.fetch_add(size, std::memory_order_relaxed);  // HUD bitrate
+    if (!self->first_video_rtp_.exchange(true))
+        debug_report_event("webrtc", "first video RTP");
     bool want_keyframe = false;
     self->jitter_.receive(
         data, size, SDL_GetTicks64(),
         [self](const uint8_t* au, size_t au_size) {
             {
                 std::lock_guard<std::mutex> lock(self->video_mutex_);
-                if (self->video_queue_.size() >= kMaxQueuedVideo)
+                if (self->video_queue_.size() >= kMaxQueuedVideo) {
                     self->video_queue_.clear();
-                self->video_queue_.emplace_back(au, au + au_size);
+                    self->video_overflow_ = true;
+                }
+                if (!self->video_overflow_)
+                    self->video_queue_.emplace_back(au, au + au_size);
             }
             self->video_cv_.notify_one();  // wake the decode thread (Switch)
         },
@@ -345,6 +459,19 @@ void Engine::on_video(uint8_t* data, size_t size, void* user) {
             if (self->peer_) peer_connection_send_nack(self->peer_, pid, blp);
         },
         &want_keyframe);
+    if (self->video_overflow_) {
+        // The decode queue overflowed and the reference chain is gone.
+        // Drop the broken tail and wait for a clean IDR instead of feeding
+        // P-frames the decoder can only conceal.
+        self->video_overflow_ = false;
+        {
+            std::lock_guard<std::mutex> lock(self->video_mutex_);
+            self->video_queue_.clear();
+        }
+        self->jitter_.reset();
+        want_keyframe = true;
+        self->log("video queue overflow: waiting for a clean IDR");
+    }
     if (want_keyframe) self->request_keyframe_locked();
 }
 
@@ -356,6 +483,8 @@ void Engine::on_audio(uint8_t* data, size_t size, void* user) {
     // audio never waits behind video/RTCP work on this thread.
     auto* self = static_cast<Engine*>(user);
     self->last_media_ticks_.store(SDL_GetTicks64(), std::memory_order_relaxed);
+    if (!self->first_audio_rtp_.exchange(true))
+        debug_report_event("webrtc", "first audio RTP");
     if (size < 12) return;
     uint8_t csrc_count = data[0] & 0x0F;
     bool has_extension = (data[0] & 0x10) != 0;
@@ -526,7 +655,12 @@ void Engine::handle_channel_message(uint16_t sid, const char* data,
                                tier_ == QualityTier::P720     ? "720"
                                : tier_ == QualityTier::P1080  ? "1080"
                                                               : "1080HQ"));
-            TierProfile profile = tier_profile(tier_);
+            TierProfile profile = tier_profile(tier_, stream_budget_);
+            log("stream budget " + std::to_string(stream_budget_) + " " +
+                std::to_string(profile.width) + "x" +
+                std::to_string(profile.height) + " " +
+                std::to_string(profile.fps) + "fps " +
+                std::to_string(profile.bitrate_kbps) + "kbps H.264");
             for (const std::string& message : xcloud::startup_messages(
                      profile.width, profile.height, profile.bitrate_kbps,
                      profile.fps))
@@ -542,6 +676,7 @@ void Engine::handle_channel_message(uint16_t sid, const char* data,
             send_on_channel_locked("control", xcloud::video_keyframe_requested());
             last_keyframe_req_ = SDL_GetTicks64();
             log("handshake complete, capabilities sent");
+            debug_report_event("webrtc", "control handshake complete");
             handshake_done_ = true;
             if (state_ == EngineState::Negotiating)
                 state_ = EngineState::WaitingForVideo;
@@ -627,18 +762,32 @@ const char* session_state_name(SessionState state) {
 }
 
 void Engine::worker() {
+#ifdef __SWITCH__
+    // RTP drain must stay ahead of the UI thread. Audio output stays higher
+    // still (0x1C) so a busy worker cannot starve the 10 ms playback deadline.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x24);
+#endif
     try {
         bool home = !home_server_id_.empty();
         set_status(home ? "Signing in to your Xbox..."
                         : "Signing in to xCloud...");
         log("fetching streaming credentials");
+        debug_report_event("auth",
+                           "authentication start account_index=" +
+                               std::to_string(account_index_) +
+                               " saved_login=" +
+                               (auth_.has_saved_login() ? "yes" : "no"));
         StreamingCredentials creds = auth_.fetch_streaming_credentials();
+        debug_report_event("auth", "authentication finished");
         // Ad-supported titles live in their own offering and will not start
         // against the regular cloud token, so a missing f2p login has to be
         // its own failure rather than a silent fall back to a session the
         // backend would refuse.
         if (ad_supported_ && !home && !creds.cloud_f2p) {
-            log("xgpuwebf2p login unavailable");
+            log("xgpuwebf2p login unavailable" +
+                (creds.cloud_f2p_error.empty()
+                     ? std::string()
+                     : ": " + creds.cloud_f2p_error));
             fail("Ad-supported streaming is not available for this account");
             return;
         }
@@ -650,6 +799,18 @@ void Engine::worker() {
         } else {
             cloud_ = creds.cloud;
         }
+        if (apply_preferred_region(cloud_, preferred_region_)) {
+            log("using preferred streaming region " + cloud_.host);
+            debug_report_event("session", "preferred region applied");
+        } else if (!preferred_region_.empty()) {
+            log("preferred streaming region unavailable, using " + cloud_.host);
+            debug_report_event("session",
+                               "preferred region unavailable, using default");
+        } else {
+            debug_report_event("session", "region Automatic");
+        }
+        debug_report_event("session",
+                           "session host " + diagnostic_endpoint(cloud_.host));
         // Without a host every request goes out as a bare path, which curl
         // rejects as a malformed URL -- a useless error for the one thing that
         // actually went wrong: the remote-play login did not come back.
@@ -703,9 +864,16 @@ void Engine::worker() {
                         std::chrono::milliseconds(100));
                 if (quit_) break;
             }
-            set_status("Requesting a session...");
+            set_status("Requesting a session · attempt " +
+                       std::to_string(attempt + 1) + " of " +
+                       std::to_string(attempts));
             log("requesting session (attempt " + std::to_string(attempt + 1) +
                 " of " + std::to_string(attempts) + ")");
+            debug_report_event("session",
+                               "session request attempt " +
+                                   std::to_string(attempt + 1) + " of " +
+                                   std::to_string(attempts));
+            const Uint64 request_started = SDL_GetTicks64();
             // Home: the console agent only accepts the android fingerprint
             // (green-vita, the working reference, always sends it) -- the
             // windows/tizen quality-tier fingerprints get AgentCommandError.
@@ -716,8 +884,12 @@ void Engine::worker() {
             else
                 session.start_cloud(title_id_);
             log("session created, polling state");
+            debug_report_event(
+                "session",
+                "session created duration_ms=" +
+                    std::to_string(SDL_GetTicks64() - request_started));
 
-            set_status("Waiting for a server...");
+            set_status("Waiting for a server · poll 0");
             bool connected = false;
             bool retry_transport = false;
             SessionState logged_state = SessionState::New;
@@ -738,6 +910,9 @@ void Engine::worker() {
                         session_state_name(state) + " (poll " +
                         std::to_string(poll) + ")");
                 }
+                set_status(std::string("Waiting for a server · ") +
+                           session_state_name(state) + " · poll " +
+                           std::to_string(poll + 1));
                 if (state == SessionState::ReadyToConnect && !connected) {
                     set_status("Authenticating...");
                     session.connect(auth_.fetch_passport_token());
@@ -830,13 +1005,21 @@ void Engine::worker() {
                               ? 2570   // ~30 min in the allocation queue
                               : 300;   // ~3.5 min for states that should move
                 if (++polls_in_state >= cap) {
+                    debug_report_event(
+                        "session",
+                        std::string("session wait timeout state=") +
+                            session_state_name(state) + " polls=" +
+                            std::to_string(poll + 1) + " interval_ms=700");
                     if (resuming_) retry_transport = true;
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(700));
             }
             session.stop();
-            if (quit_) return;
+            if (quit_) {
+                debug_report_event("session", "cancelled by user");
+                return;
+            }
             if (retry_transport) {
                 reconnect_requested_ = false;  // consumed with this attempt
                 if (attempt == attempts - 1) {
@@ -885,6 +1068,8 @@ void Engine::worker() {
             }
             log("session attempt " + std::to_string(attempt + 1) +
                 " failed: " + session_error);
+            debug_report_event("session",
+                               "session attempt failed: " + session_error);
             if (!console_not_ready || attempt == attempts - 1) {
                 fail(console_not_ready
                          ? "Your console never finished registering for remote "
@@ -895,6 +1080,9 @@ void Engine::worker() {
             }
         }
     } catch (const std::exception& error) {
+        debug_report_event("session",
+                           std::string("session flow exception: ") +
+                               error.what());
         fail(error.what());
     }
 }
@@ -980,6 +1168,7 @@ void Engine::rearm_for_resume() {
 bool Engine::run_peer(GssvSession& session) {
     if (!resuming_) state_ = EngineState::Negotiating;
     set_status("Negotiating connection...");
+    debug_report_event("webrtc", "peer creation start");
 
     PeerConfiguration config{};
     config.ice_servers[0].urls = "stun:stun.l.google.com:19302";
@@ -994,9 +1183,11 @@ bool Engine::run_peer(GssvSession& session) {
         std::lock_guard<std::timed_mutex> lock(peer_mutex_);
         peer_ = peer_connection_create(&config);
         if (!peer_) {
+            debug_report_event("webrtc", "peer creation failed");
             fail("Failed to create peer connection");
             return true;
         }
+        debug_report_event("webrtc", "peer created");
         peer_connection_oniceconnectionstatechange(peer_,
                                                    &Engine::on_state_change);
         // NOTE: the client must open these channels, but libpeer can only send
@@ -1018,6 +1209,7 @@ bool Engine::run_peer(GssvSession& session) {
     }
     log("local offer created (" + std::to_string(std::strlen(offer)) +
         " bytes)");
+    debug_report_event("webrtc", "ICE gathering start, local offer ready");
 
     // The base offer now matches the known-good native client's template
     // exactly (recvonly, PT 102, full fmtp, goog-remb/fir, stereo opus).
@@ -1044,12 +1236,15 @@ bool Engine::run_peer(GssvSession& session) {
     // dropped by the server -> connection never completes).
     std::string answer = session.exchange_sdp(munged);
     log("answer received (" + std::to_string(answer.size()) + " bytes)");
+    debug_report_event("webrtc", "SDP answer received");
     // Dump both SDPs for offline inspection of ICE/setup/codec lines.
     {
         std::lock_guard<std::mutex> lock(log_mutex_);
         if (log_file_) {
+            const std::string offer_log = redact_sdp_secrets(munged);
+            const std::string answer_log = redact_sdp_secrets(answer);
             std::fprintf(log_file_, "----- OFFER -----\n%s\n----- ANSWER -----\n%s\n-----\n",
-                         munged.c_str(), answer.c_str());
+                         offer_log.c_str(), answer_log.c_str());
         }
     }
 
@@ -1116,6 +1311,31 @@ bool Engine::run_peer(GssvSession& session) {
     for (const std::string& candidate : remote) log("  remote cand: " + candidate);
     for (const std::string& candidate : local_candidates_from_sdp(munged))
         log("  local  cand: " + candidate);
+    {
+        int host = 0, srflx = 0, relay = 0, other = 0;
+        auto count = [&](const std::string& candidate) {
+            std::string kind = ice_candidate_kind(candidate);
+            if (kind == "host") ++host;
+            else if (kind == "srflx") ++srflx;
+            else if (kind == "relay") ++relay;
+            else ++other;
+        };
+        for (const std::string& candidate : remote) count(candidate);
+        int local_host = 0, local_other = 0;
+        for (const std::string& candidate : local_candidates_from_sdp(munged)) {
+            if (ice_candidate_kind(candidate) == "host") ++local_host;
+            else ++local_other;
+        }
+        debug_report_event(
+            "webrtc",
+            "ICE gathering finished remote=" + std::to_string(remote.size()) +
+                " host=" + std::to_string(host) +
+                " srflx=" + std::to_string(srflx) +
+                " relay=" + std::to_string(relay) +
+                " other=" + std::to_string(other) +
+                " local_host=" + std::to_string(local_host) +
+                " local_other=" + std::to_string(local_other));
+    }
     if (remote.empty()) {
         fail("Server sent no ICE candidates");
         return true;
@@ -1131,6 +1351,7 @@ bool Engine::run_peer(GssvSession& session) {
                                                SDP_TYPE_ANSWER);
     }
     log("remote description set, checking connectivity");
+    debug_report_event("webrtc", "ICE checks started");
 
     // GSSV keepalive is a blocking HTTPS request (timeout as high as 15 s).
     // It must never run on this thread: the loop below is also the sole
@@ -1213,6 +1434,9 @@ bool Engine::run_peer(GssvSession& session) {
     Uint64 last_rr = SDL_GetTicks64();
     Uint64 last_consent = SDL_GetTicks64();
     Uint64 last_audio_stats = SDL_GetTicks64();
+    Uint64 last_debug_sample = SDL_GetTicks64();
+    uint64_t prev_sample_bytes = 0;
+    Uint64 prev_sample_time = SDL_GetTicks64();
     Uint64 prev_audio_time = SDL_GetTicks64();
     uint32_t prev_audio_frames = 0;
     uint32_t prev_audio_out = 0;
@@ -1270,6 +1494,13 @@ bool Engine::run_peer(GssvSession& session) {
             last_logged_state = current;
             log(std::string("peer state: ") +
                 peer_connection_state_to_string(current));
+            debug_report_event(
+                "webrtc",
+                std::string("ICE state ") +
+                    peer_connection_state_to_string(current));
+            if (current == PEER_CONNECTION_CONNECTED ||
+                current == PEER_CONNECTION_COMPLETED)
+                debug_report_event("webrtc", "DTLS/SCTP negotiation underway");
         }
 
         // channels_open_ is set from libpeer's SCTP onopen (association up).
@@ -1277,7 +1508,9 @@ bool Engine::run_peer(GssvSession& session) {
         // distinct even (DTLS-client) stream ids, then start the handshake.
         if (channels_open_ && !opened_channels) {
             opened_channels = true;
+            debug_report_event("webrtc", "SCTP association open");
             open_data_channels();
+            debug_report_event("webrtc", "data channels opened");
             set_status("Handshaking...");
         }
 
@@ -1440,7 +1673,8 @@ bool Engine::run_peer(GssvSession& session) {
                             peer_, fraction, cumulative, highest_ext, 0);
                         peer_connection_send_remb(
                             peer_,
-                            static_cast<uint32_t>(tier_profile(tier_).bitrate_kbps) *
+                            static_cast<uint32_t>(
+                                tier_profile(tier_, stream_budget_).bitrate_kbps) *
                                 1000u);
                     }
                 }
@@ -1457,9 +1691,46 @@ bool Engine::run_peer(GssvSession& session) {
                 prev_hud_bytes = vb;
                 prev_hud_time = now;
                 float loss_pct = static_cast<float>(fraction) * 100.0f / 255.0f;
-                dk_video_.set_net_stats(mbps, loss_pct, audio_.stats().queue_ms);
+                last_loss_pct_ = loss_pct;
+                auto audio_stats = audio_.stats();
+                auto video_stats = jitter_.stats();
+                StreamProfile asked = stream_profile(tier_, stream_budget_);
+                DkVideoRenderer::HudStats hud;
+                hud.mbps = mbps;
+                hud.loss_pct = loss_pct;
+                hud.buffer_ms = audio_stats.queue_ms;
+                hud.underruns = audio_stats.underruns;
+                hud.target_fps = asked.fps;
+                hud.target_kbps = asked.bitrate_kbps;
+                hud.budget = stream_budget_;
+                hud.frames_dropped = video_stats.dropped;
+                hud.nacks = video_stats.nacks;
+                hud.pli = pli_sent_.load(std::memory_order_relaxed);
+                std::snprintf(hud.region, sizeof(hud.region), "%s",
+                              preferred_region_.empty()
+                                  ? "Automatic"
+                                  : preferred_region_.c_str());
+                dk_video_.set_hud_stats(hud);
 #endif
             }
+        }
+
+        if (now - last_debug_sample >= 5000) {
+            uint64_t vb = video_bytes_.load(std::memory_order_relaxed);
+            double dt = now > prev_sample_time
+                            ? static_cast<double>(now - prev_sample_time)
+                            : 0.0;
+            float sample_mbps =
+                dt > 0.0 ? static_cast<float>(
+                               static_cast<double>(vb - prev_sample_bytes) * 8.0 /
+                               dt / 1000.0)
+                         : 0.0f;
+            prev_sample_bytes = vb;
+            prev_sample_time = now;
+            last_debug_sample = now;
+            // Do not call report_stats() here: it advances the RTCP loss
+            // window the once-per-second receiver report already owns.
+            sample_metrics(sample_mbps, last_loss_pct_);
         }
 
         // Audio pipeline telemetry: cumulative counters logged once per second
@@ -1622,6 +1893,40 @@ bool Engine::run_peer(GssvSession& session) {
             if (peer_) peer_connection_send_consent(peer_);
         }
 
+        // A frame can lose its last packet and then see no newer packet, so
+        // receive() never runs the hold timeout. Expire it here as well.
+        {
+            bool want_keyframe = false;
+            std::lock_guard<std::timed_mutex> lock(peer_mutex_);
+            jitter_.expire(
+                now,
+                [this](const uint8_t* au, size_t au_size) {
+                    std::lock_guard<std::mutex> video_lock(video_mutex_);
+                    if (video_queue_.size() >= kMaxQueuedVideo) {
+                        video_queue_.clear();
+                        video_overflow_ = true;
+                    }
+                    if (!video_overflow_)
+                        video_queue_.emplace_back(au, au + au_size);
+                    video_cv_.notify_one();
+                },
+                [this](uint16_t pid, uint16_t blp) {
+                    if (peer_) peer_connection_send_nack(peer_, pid, blp);
+                },
+                &want_keyframe);
+            if (video_overflow_) {
+                video_overflow_ = false;
+                {
+                    std::lock_guard<std::mutex> video_lock(video_mutex_);
+                    video_queue_.clear();
+                }
+                jitter_.reset();
+                want_keyframe = true;
+                log("video queue overflow: waiting for a clean IDR");
+            }
+            if (want_keyframe) request_keyframe_locked();
+        }
+
         // Only yield when idle. While video is flowing we loop right back and
         // keep draining at full speed (the select() inside paces idle cycles).
         if (!drained_any)
@@ -1641,6 +1946,9 @@ bool Engine::run_peer(GssvSession& session) {
 // whichever frame is latest, so intermediate frames are dropped at present time,
 // never skipped at decode time.
 void Engine::decode_loop() {
+    // Hardware decode feeds the present clock. Keep it above the main thread
+    // and below audio, so a late frame does not add a refresh of lag.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x28);
     while (!quit_) {
         std::vector<uint8_t> unit;
         uint32_t gen;
@@ -1655,7 +1963,15 @@ void Engine::decode_loop() {
             video_queue_.pop_front();
             gen = stream_gen_.load(std::memory_order_relaxed);
         }
-        if (video_.decode(unit.data(), unit.size())) {
+        Uint64 decode_started = SDL_GetTicks64();
+        bool decoded = video_.decode(unit.data(), unit.size());
+        last_decode_ms_.store(
+            static_cast<uint32_t>(SDL_GetTicks64() - decode_started),
+            std::memory_order_relaxed);
+        if (decoded) {
+            decoded_frames_.fetch_add(1, std::memory_order_relaxed);
+            if (!first_decoded_.exchange(true))
+                debug_report_event("webrtc", "first frame decoded");
             // A mid-stream reconnect re-armed while this AU was in flight:
             // the frame belongs to the dead stream. Publishing it, or letting
             // it set got_frame_, would clear resuming_ early -- unpinning
@@ -1714,7 +2030,10 @@ void Engine::decode_loop() {
         }
         // Recover from packet loss / corrupt frames with a fresh keyframe
         // (throttled) instead of staying blocky until the next periodic IDR.
-        if (video_.take_error()) request_keyframe();
+        if (video_.take_error()) {
+            decode_errors_.fetch_add(1, std::memory_order_relaxed);
+            request_keyframe();
+        }
         // Garbage in, nothing out (#45): ffmpeg swallows corrupt AUs with
         // warnings only -- send_packet succeeds and no corrupt frame is ever
         // emitted, so take_error() never latches while the picture is dead.
@@ -1797,9 +2116,10 @@ SDL_Texture* Engine::pump_video() {
             }
         }
         if (frame) {
+            const bool new_present = frame_seq != last_present_seq_;
             // Hold accounting for the pace| line: how many refreshes the
             // previous frame stayed up (2/2/2... = perfect 30 fps cadence).
-            if (frame_seq != last_present_seq_) {
+            if (new_present) {
                 pace_new_.fetch_add(1, std::memory_order_relaxed);
                 if (last_present_seq_) {
                     if (present_hold_refreshes_ == 1)
@@ -1822,7 +2142,11 @@ SDL_Texture* Engine::pump_video() {
                 pace_repeat_.fetch_add(1, std::memory_order_relaxed);
                 ++present_hold_refreshes_;
             }
+            Uint64 present_started = SDL_GetTicks64();
             dk_video_.render(frame);
+            if (new_present)
+                note_present(static_cast<uint32_t>(SDL_GetTicks64() -
+                                                   present_started));
         }
         next_present_counter_ += interval;
         if (next_present_counter_ < now)

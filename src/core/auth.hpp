@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "http.hpp"
 
@@ -21,9 +22,21 @@ struct DeviceCode {
 
 enum class PollResult { Pending, Authorized, Expired };
 
+// RFC 8628: slow_down increases the polling interval by 5 seconds and that
+// longer interval stays in force for later polls. authorization_pending leaves
+// the interval unchanged. Returns the interval to use after this poll error.
+int device_code_poll_interval(const std::string& error, int interval_secs);
+
+struct ServerRegion {
+    std::string name;      // label from the login response, or the host
+    std::string base_uri;  // https://<region>.gssv-play-prod.xboxlive.com
+    bool is_default = false;
+};
+
 struct EndpointCredentials {
     std::string host;   // e.g. https://uks.gssv-play-prod.xboxlive.com
     std::string token;  // gsToken bearer
+    std::vector<ServerRegion> regions;
 };
 
 struct StreamingCredentials {
@@ -41,7 +54,16 @@ struct StreamingCredentials {
     // still do; an empty host means cloud is unavailable.
     std::string cloud_error;
     std::optional<EndpointCredentials> cloud_f2p;
+    // Why the ad-supported login failed, if it did. Missing this offering is
+    // normal for many accounts, so it is not a login failure by itself.
+    std::string cloud_f2p_error;
 };
+
+// Use preferred_uri when that offering listed it. An empty preference, or a
+// URI the login response did not offer, leaves the default host unchanged.
+// Returns true when the preferred host was applied.
+bool apply_preferred_region(EndpointCredentials& credentials,
+                            const std::string& preferred_uri);
 
 struct XboxProfile {
     std::string gamertag;
@@ -64,7 +86,7 @@ public:
     void set_token_store(std::string path);
 
     DeviceCode request_device_code();
-    PollResult poll_device_code(const DeviceCode& code);
+    PollResult poll_device_code(DeviceCode& code);
 
     // When set, in-flight auth HTTP calls abort promptly once *flag becomes
     // true. Lets the sign-in worker unblock at shutdown (same contract as

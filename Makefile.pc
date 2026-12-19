@@ -1,16 +1,25 @@
 # Desktop (macOS/Linux) build of the CLI test harness.
 # Usage: make -f Makefile.pc && ./build/pc/greennx login
+# Host tests: make -f Makefile.pc test && ./build/pc/host-tests
 
 CXX      ?= clang++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 OUT      := build/pc
 SRC      := $(wildcard src/core/*.cpp) src/cli/main.cpp
+CORE     := $(wildcard src/core/*.cpp)
 
 $(OUT)/greennx: $(SRC) src/core/*.hpp vendor/json.hpp
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) $(SRC) -lcurl -o $@
 
+$(OUT)/host-tests: tests/host_tests.cpp $(CORE) src/core/*.hpp vendor/json.hpp src/switch/stream/audio_jitter.cpp src/switch/stream/audio_jitter.hpp src/switch/stream/video_jitter.cpp src/switch/stream/video_jitter.hpp src/switch/stream/audio_inbox.hpp
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) tests/host_tests.cpp $(CORE) src/switch/stream/audio_jitter.cpp src/switch/stream/video_jitter.cpp -lcurl -lopus -o $@
+
+test: $(OUT)/host-tests
+	$(OUT)/host-tests
+
 clean:
 	rm -rf build/pc
 
-.PHONY: clean
+.PHONY: clean test

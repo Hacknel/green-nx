@@ -11,9 +11,10 @@ endif
 include $(DEVKITPRO)/libnx/switch_rules
 
 APP_TITLE   := green-nx
-APP_AUTHOR  := rmrf404
+APP_AUTHOR  := rmrf404 / Hacknel
 APP_VERSION := 1.0.31pre2
 APP_ICON    := icon.jpg
+GNX_BUILD   ?= $(shell git -c safe.directory=$(CURDIR) rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
 
 TARGET   := green-nx
 BUILD    := build-switch
@@ -21,10 +22,11 @@ SOURCES  := src/core src/switch vendor
 INCLUDES := src vendor deps/shim/include
 ROMFS    := romfs
 
-DEFINES := -DGNX_VERSION=\"$(APP_VERSION)\"
+DEFINES := -DGNX_VERSION=\"$(APP_VERSION)\" -DGNX_BUILD=\"$(GNX_BUILD)\"
 
 # Native streaming switches on automatically once the WebRTC deps are built
-# (bash deps/build-switch.sh). Until then the app falls back to libnxbox.
+# (bash deps/build-switch.sh). Until those archives exist, the Switch build
+# stops before linking the streaming engine.
 GNXROOT := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))
 ifneq ($(strip $(wildcard $(GNXROOT)deps/switch/lib/libpeer.a)),)
 DEFINES     += -DGNX_NATIVE_STREAM

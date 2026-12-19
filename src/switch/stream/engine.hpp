@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../../core/auth.hpp"
+#include "../../core/debug_report.hpp"
 #include "../../core/session.hpp"
 #include "../../core/xcloud_protocol.hpp"
 #include "audio_player.hpp"
@@ -81,6 +82,21 @@ public:
     // Luma sharpening level (0=Off..3=High), forwarded to the deko3d
     // renderer. Set from the "sharpness" setting before each stream start.
     void set_sharpness(int level) { sharpness_ = level; }
+
+    // 0=Full (current bitrate and 60 fps), 1=Balanced (lower bitrate),
+    // 2=Battery (lower bitrate and 30 fps). H.264 stays the only codec.
+    // Set before each stream start; default Full keeps today's stream.
+    void set_stream_budget(int budget) { stream_budget_ = budget; }
+
+    // Empty keeps the region Xbox marked isDefault. A URI the next login
+    // does not offer is ignored, so a stale choice cannot blank the host.
+    void set_preferred_region(std::string uri) {
+        preferred_region_ = std::move(uri);
+    }
+
+    // Local account slot, never an email or gamertag. Set before start().
+    void set_account_index(int index) { account_index_ = index; }
+    void set_region_bypass(bool enabled) { region_bypass_ = enabled; }
 
     // Draw the on-screen debug HUD overlay while streaming. Forwarded live so
     // the in-stream combo can flip it mid-session, not just before start().
@@ -199,8 +215,26 @@ private:
     float audio_gain_ = 1.0f;       // forwarded to AudioPlayer::set_gain
     VideoPacing pacing_ = VideoPacing::Steady;  // set before start()
     int sharpness_ = 0;  // 0=Off..3=High, forwarded to DkVideoRenderer
+    int stream_budget_ = 0;  // 0=Full, 1=Balanced, 2=Battery
+    std::string preferred_region_;  // empty = offering default
+    int account_index_ = 0;
+    bool region_bypass_ = false;
+    Uint64 connect_started_ = 0;
+    std::atomic<uint32_t> decoded_frames_{0};
+    std::atomic<uint32_t> presented_frames_{0};
+    std::atomic<uint32_t> decode_errors_{0};
+    std::atomic<uint32_t> last_decode_ms_{0};
+    std::atomic<uint32_t> last_present_ms_{0};
+    std::atomic<bool> first_video_rtp_{false};
+    std::atomic<bool> first_audio_rtp_{false};
+    std::atomic<bool> first_decoded_{false};
+    std::atomic<bool> first_presented_{false};
+    uint64_t peak_used_memory_ = 0;
+    float last_loss_pct_ = 0;
 public:
     void log(const std::string& line);  // also used by the libpeer log sink
+    void note_present(uint32_t present_ms);
+    void sample_metrics(float mbps, float loss_pct);
 
 private:
     FILE* log_file_ = nullptr;
@@ -294,6 +328,7 @@ private:
     std::mutex video_mutex_;
     std::condition_variable video_cv_;  // wakes decode_loop when an AU arrives
     std::deque<std::vector<uint8_t>> video_queue_;
+    bool video_overflow_ = false;  // worker thread only
     std::atomic<bool> got_frame_{false};
     std::atomic<uint64_t> video_bytes_{0};  // RTP video bytes rx (HUD bitrate)
 
