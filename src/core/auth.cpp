@@ -200,15 +200,37 @@ EndpointCredentials XboxAuth::streaming_login(const std::string& gssv_token,
     credentials.token = response.at("gsToken");
     for (const json& region :
          response.at("offeringSettings").value("regions", json::array())) {
-        if (region.value("isDefault", false)) {
-            credentials.host = region.value("baseUri", "");
-            break;
+        ServerRegion entry;
+        entry.base_uri = region.value("baseUri", "");
+        if (entry.base_uri.empty()) continue;
+        entry.name = region.value("name", "");
+        if (entry.name.empty()) {
+            std::string host = entry.base_uri;
+            size_t scheme = host.find("://");
+            if (scheme != std::string::npos) host = host.substr(scheme + 3);
+            size_t dot = host.find('.');
+            entry.name = dot == std::string::npos ? host : host.substr(0, dot);
         }
+        entry.is_default = region.value("isDefault", false);
+        if (entry.is_default) credentials.host = entry.base_uri;
+        credentials.regions.push_back(std::move(entry));
     }
     if (credentials.host.empty())
         throw std::runtime_error("streaming login " + offering +
                                  ": no default region");
     return credentials;
+}
+
+bool apply_preferred_region(EndpointCredentials& credentials,
+                            const std::string& preferred_uri) {
+    if (preferred_uri.empty()) return false;
+    for (const ServerRegion& region : credentials.regions) {
+        if (region.base_uri == preferred_uri) {
+            credentials.host = preferred_uri;
+            return true;
+        }
+    }
+    return false;
 }
 
 StreamingCredentials XboxAuth::fetch_streaming_credentials() {
@@ -238,8 +260,9 @@ StreamingCredentials XboxAuth::fetch_streaming_credentials() {
     }
     try {
         credentials.cloud_f2p = streaming_login(gssv_token, "xgpuwebf2p");
-    } catch (const std::exception&) {
+    } catch (const std::exception& error) {
         credentials.cloud_f2p = std::nullopt;
+        credentials.cloud_f2p_error = error.what();
     }
     return credentials;
 }

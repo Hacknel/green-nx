@@ -82,6 +82,17 @@ public:
     // renderer. Set from the "sharpness" setting before each stream start.
     void set_sharpness(int level) { sharpness_ = level; }
 
+    // 0=Full (current bitrate and 60 fps), 1=Balanced (lower bitrate),
+    // 2=Battery (lower bitrate and 30 fps). H.264 stays the only codec.
+    // Set before each stream start; default Full keeps today's stream.
+    void set_stream_budget(int budget) { stream_budget_ = budget; }
+
+    // Empty keeps the region Xbox marked isDefault. A URI the next login
+    // does not offer is ignored, so a stale choice cannot blank the host.
+    void set_preferred_region(std::string uri) {
+        preferred_region_ = std::move(uri);
+    }
+
     // Draw the on-screen debug HUD overlay while streaming. Forwarded live so
     // the in-stream combo can flip it mid-session, not just before start().
     void set_debug_hud(bool enabled) {
@@ -199,6 +210,8 @@ private:
     float audio_gain_ = 1.0f;       // forwarded to AudioPlayer::set_gain
     VideoPacing pacing_ = VideoPacing::Steady;  // set before start()
     int sharpness_ = 0;  // 0=Off..3=High, forwarded to DkVideoRenderer
+    int stream_budget_ = 0;  // 0=Full, 1=Balanced, 2=Battery
+    std::string preferred_region_;  // empty = offering default
 public:
     void log(const std::string& line);  // also used by the libpeer log sink
 

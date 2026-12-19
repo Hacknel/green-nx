@@ -1,5 +1,7 @@
 #include "names.hpp"
 
+#include <cstdio>
+#include <string>
 #include <unordered_map>
 
 #include "../core/http.hpp"
@@ -81,10 +83,29 @@ void Names::worker() {
 
         busy_ = true;
         try {
-            fetch_names(http, batch);
-        } catch (const std::exception&) {
+            std::string failures;
+            fetch_names(http, batch, "US", "en-US", &failures);
+            if (!failures.empty()) {
+#ifdef __SWITCH__
+                if (FILE* f = std::fopen(
+                        "sdmc:/switch/green-nx/library-log.txt", "a")) {
+                    std::fprintf(f, "search names:\n%s", failures.c_str());
+                    std::fclose(f);
+                }
+#endif
+            }
+        } catch (const std::exception& error) {
             // Metadata is best-effort: the ids stay in requested_ so a failed
             // batch is not retried in a loop, and the cards keep their id.
+#ifdef __SWITCH__
+            if (FILE* f =
+                    std::fopen("sdmc:/switch/green-nx/library-log.txt", "a")) {
+                std::fprintf(f, "search names: %s\n", error.what());
+                std::fclose(f);
+            }
+#else
+            (void)error;
+#endif
         }
         busy_ = false;
 

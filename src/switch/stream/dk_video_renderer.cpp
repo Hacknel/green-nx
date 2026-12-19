@@ -548,13 +548,14 @@ void DkVideoRenderer::update_hud(AVFrame* frame) {
     char buf[160];
     if (net_valid_.load(std::memory_order_relaxed)) {
         std::snprintf(buf, sizeof(buf),
-                      "%dx%d\n%.0f fps  %.1f Mbps\nloss %.1f%%  buf %dms",
+                      "%dx%d  H.264\n%.0f fps  %.1f Mbps\nloss %.1f%%  buf %dms  under %u",
                       frame->width, frame->height, fps_,
                       net_mbps_.load(std::memory_order_relaxed),
                       net_loss_.load(std::memory_order_relaxed),
-                      net_buffer_ms_.load(std::memory_order_relaxed));
+                      net_buffer_ms_.load(std::memory_order_relaxed),
+                      net_underruns_.load(std::memory_order_relaxed));
     } else {
-        std::snprintf(buf, sizeof(buf), "%dx%d\n%.0f fps", frame->width,
+        std::snprintf(buf, sizeof(buf), "%dx%d  H.264\n%.0f fps", frame->width,
                       frame->height, fps_);
     }
     // The reconnect notice leads; the stats join it only when the debug HUD
